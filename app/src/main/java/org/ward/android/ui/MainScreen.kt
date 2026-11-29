@@ -93,6 +93,16 @@ fun MainScreen(vm: AppViewModel, onAddAccount: () -> Unit) {
     LaunchedEffect(accounts) {
         if (accountFilter != null && accounts.none { it.id == accountFilter }) accountFilter = null
     }
+    var addAccountCountBaseline by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(addAccountScreen, accounts.size) {
+        if (!addAccountScreen) {
+            addAccountCountBaseline = null
+        } else if (addAccountCountBaseline == null) {
+            addAccountCountBaseline = accounts.size
+        } else if (accounts.size > addAccountCountBaseline!!) {
+            addAccountScreen = false
+        }
+    }
     val currentChat by vm.selectedChatEntity.collectAsState()
     if (addAccountScreen) { WelcomeScreen(vm, onBack = { addAccountScreen = false }); return }
     val showChat = selected != null && currentChat != null

@@ -84,9 +84,14 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
     LaunchedEffect(url, downloadRequested) {
         if (file == null && (autoDownload || downloadRequested)) {
             loading = true
-            file = vm.core.localFile(url, downloadName, mime)
-            failed = file == null
-            loading = false
+            failed = false
+            try {
+                file = vm.core.localFile(url, downloadName, mime)
+                failed = file == null
+            } finally {
+                loading = false
+                downloadRequested = false
+            }
         } else if (file == null) {
             loading = false
         }
@@ -145,10 +150,10 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
             }
             else Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(if (failed) "Could not load image" else name, color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-                if (!failed) TextButton(onClick = { downloadRequested = true }) { Text("Download") }
+                TextButton(onClick = { failed = false; downloadRequested = true }) { Text(if (failed) "Retry" else "Download") }
             }
         }
-        mime.startsWith("video/") -> VideoAttachment(file, name, loading, failed, progress, size, encrypted, mime, pending, { downloadRequested = true }, ::saveFile)
+        mime.startsWith("video/") -> VideoAttachment(file, name, loading, failed, progress, size, encrypted, mime, pending, { failed = false; downloadRequested = true }, ::saveFile)
         mime.startsWith("audio/") -> AudioAttachment(file, name, loading, failed, progress, mime, vm, url, pending, { downloadRequested = true }, ::saveFile)
         else -> {
             Row(Modifier.combinedClickable(
@@ -172,7 +177,7 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
                         Text(if (pending) "Sending…" else if (failed) "Download failed" else formatBytes(size) +
                             if (encrypted) " · encrypted" else "", fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (file == null && !failed) TextButton(onClick = { downloadRequested = true }) { Text("Download") }
+                        if (file == null) TextButton(onClick = { failed = false; downloadRequested = true }) { Text(if (failed) "Retry" else "Download") }
                     }
                 }
             }
@@ -200,7 +205,7 @@ private fun VideoAttachment(file: File?, name: String, loading: Boolean, failed:
                     Icon(Icons.Filled.Movie, null, Modifier.size(34.dp))
                     Text(if (failed) "Could not load video" else name, fontSize = 12.sp,
                         color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (!failed) TextButton(onClick = onDownload) { Text("Download") }
+                    TextButton(onClick = onDownload) { Text(if (failed) "Retry" else "Download") }
                 }
             }
         }

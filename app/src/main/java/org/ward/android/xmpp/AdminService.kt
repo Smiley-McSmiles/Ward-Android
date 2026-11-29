@@ -120,9 +120,12 @@ class AdminService(private val connection: XMPPConnection, private val domain: S
                 "boolean" -> FormField.booleanBuilder(f.varName).setLabel(f.label).setDescription(f.desc)
                     .setValue(vals.firstOrNull() == "1" || vals.firstOrNull() == "true").build()
                 "jid-multi" -> FormField.jidMultiBuilder(f.varName).setLabel(f.label).setDescription(f.desc)
-                    .addValues(vals.map { JidCreate.from(it) }).build()
-                "jid-single" -> FormField.jidSingleBuilder(f.varName).setLabel(f.label).setDescription(f.desc)
-                    .setValue(vals.firstOrNull()?.let { JidCreate.from(it) }).build()
+                    .addValues(vals.mapNotNull { v -> runCatching { JidCreate.from(v) }.getOrNull() }).build()
+                "jid-single" -> {
+                    val b = FormField.jidSingleBuilder(f.varName).setLabel(f.label).setDescription(f.desc)
+                    vals.firstOrNull()?.let { v -> runCatching { JidCreate.from(v) }.getOrNull() }?.let { b.setValue(it) }
+                    b.build()
+                }
                 "list-multi" -> FormField.listMultiBuilder(f.varName).setLabel(f.label).setDescription(f.desc)
                     .addValues(vals).build()
                 "list-single" -> FormField.listSingleBuilder(f.varName).setLabel(f.label).setDescription(f.desc)

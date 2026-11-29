@@ -122,8 +122,10 @@ private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
     val latest = accounts.firstOrNull { it.jid.equals(targetJid, ignoreCase = true) }
     val state = latest?.let { states[it.id] }
     LaunchedEffect(state?.state) {
-        if (state?.state == "online") busy = false
-        if (state?.state == "error") { error = state.error; busy = false }
+        when (state?.state) {
+            "online", "offline", "locked" -> busy = false
+            "error" -> { error = state.error; busy = false }
+        }
     }
     Scaffold(topBar = {
         TopAppBar(title = { Text("Sign in") }, navigationIcon = {
@@ -287,10 +289,11 @@ Column(Modifier.widthIn(max = 460.dp)) {
                         try {
                             withContext(Dispatchers.IO) { Registration.createAccount(domain, username, password) }
                             vm.addAccount("$username@$domain", password, true,
-                                onError = { error = it; busy = false }).join()
-                            busy = false
+                                onError = { error = it }).join()
                         } catch (e: Exception) {
-                            error = e.message ?: "Could not create the account"; busy = false
+                            error = e.message ?: "Could not create the account"
+                        } finally {
+                            busy = false
                         }
                     }
                 }, Modifier.fillMaxWidth().height(50.dp), enabled = !busy, shape = CircleShape) {

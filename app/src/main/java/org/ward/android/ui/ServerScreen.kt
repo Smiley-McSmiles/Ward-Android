@@ -77,7 +77,7 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
                 users = svc.users()
             }
         } catch (e: Exception) { error = adminError(e) }
-        loading = false
+        finally { loading = false }
     }
     LaunchedEffect(accountId, refresh, states[accountId]?.state) {
         if (states[accountId]?.state == "online") load()
@@ -348,7 +348,7 @@ fun AdminCommandScreen(vm: AppViewModel, accountId: Long, command: AdminCommand,
         busy = true
         try { withContext(Dispatchers.IO) { apply(svc?.execute(command.jid, command.node) ?: error("Not connected")) } }
         catch (e: Exception) { error = adminError(e) }
-        busy = false
+        finally { busy = false }
     }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -685,7 +685,7 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
             try {
                 withContext(Dispatchers.IO) { info = s.discoverInfo(jid); items = s.discoverItems(jid) }
             } catch (e: Exception) { error = e.message ?: "Could not query the service" }
-            busy = false
+            finally { busy = false }
         }
     }
     LaunchedEffect(Unit) { query() }

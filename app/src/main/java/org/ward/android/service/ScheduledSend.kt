@@ -115,9 +115,22 @@ object ScheduledSendStore {
             }
             return false
         }
-        core.sendText(chat, message.text, null)
-        remove(context, id, commit = true)
-        return true
+        val sent = runCatching { core.sendText(chat, message.text, null) }.isSuccess
+        if (sent) {
+            remove(context, id, commit = true)
+            return true
+        }
+        if (message.attempts + 1 >= MAX_ATTEMPTS) {
+            remove(context, id, commit = true)
+        } else {
+            val updated = message.copy(at = System.currentTimeMillis() + 120_000L, attempts = message.attempts + 1)
+            synchronized(lock) {
+                val next = all(context).filterNot { it.id == updated.id } + updated
+                save(context, next, commit = true)
+            }
+            schedule(context, updated)
+        }
+        return false
     }
 }
 

@@ -372,6 +372,7 @@ class CallManager(private val session: XmppSession) {
         }
         val sdp = JingleSdp.jingleToSdp(xml, answering = false) ?: run {
             session.core.addXmlLog(session.account.id, true, "Jingle: could not parse session-initiate SDP")
+            fail("Could not start the call")
             return
         }
         answering = true
@@ -420,11 +421,12 @@ class CallManager(private val session: XmppSession) {
     }
 
     private fun sendJingleRaw(action: String, jingleXml: String) {
+        val target = runCatching { JidCreate.from(peerFullJid.ifBlank { peerJid }) }.getOrNull() ?: return
         val iq = RawJingleIq(jingleXml)
-        iq.to = JidCreate.from(peerFullJid.ifBlank { peerJid })
+        iq.to = target
         iq.type = IQ.Type.set
         session.core.addXmlLog(session.account.id, false, iq.toXML(org.jivesoftware.smack.packet.XmlEnvironment.EMPTY).toString())
-        session.connection?.sendStanza(iq)
+        session.core.scope.launch { runCatching { session.connection?.sendStanza(iq) } }
     }
 
     private fun safeXmlDoc(xml: String): org.w3c.dom.Document? = runCatching {
@@ -689,12 +691,27 @@ class CallManager(private val session: XmppSession) {
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 session.core.addXmlLog(session.account.id, true, "WebRTC ICE state: $state")
                 if (state == PeerConnection.IceConnectionState.CONNECTED || state == PeerConnection.IceConnectionState.COMPLETED) {
+                    iceDisconnectRunnable?.let { handler.removeCallbacks(it) }
+                    iceDisconnectRunnable = null
                     session.core.call.value?.let { s ->
                         if (s.phase != "ACTIVE" && s.phase != "ENDED") {
                             publish(s.copy(phase = "ACTIVE", startedAt = System.currentTimeMillis()))
                         }
                     }
+                } else if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
+                    if (session.core.call.value?.phase == "ACTIVE" && iceDisconnectRunnable == null) {
+                        val r = Runnable {
+                            iceDisconnectRunnable = null
+                            if (session.core.call.value?.phase == "ACTIVE") {
+                                fail("Call connection lost")
+                            }
+                        }
+                        iceDisconnectRunnable = r
+                        handler.postDelayed(r, 15_000)
+                    }
                 } else if (state == PeerConnection.IceConnectionState.FAILED) {
+                    iceDisconnectRunnable?.let { handler.removeCallbacks(it) }
+                    iceDisconnectRunnable = null
                     fail("The call could not connect. ${connectFailureHint()}")
                 }
             }
@@ -736,9 +753,10 @@ class CallManager(private val session: XmppSession) {
                 }
             }
         })
+        if (pc == null) return null
         val audioSource = f.createAudioSource(MediaConstraints())
-        audioTrack = f.createAudioTrack("ward-audio", audioSource).also { pc!!.addTrack(it, listOf("ward")) }
-        if (wantsVideo) attachVideo(pc!!, f)
+        audioTrack = f.createAudioTrack("ward-audio", audioSource).also { pc.addTrack(it, listOf("ward")) }
+        if (wantsVideo) attachVideo(pc, f)
         peer = pc
         return pc
     }
@@ -748,7 +766,8 @@ class CallManager(private val session: XmppSession) {
             val enumerator = Camera2Enumerator(context)
             val name = enumerator.deviceNames.firstOrNull { enumerator.isFrontFacing(it) } ?: enumerator.deviceNames.firstOrNull() ?: return
             val capturer = enumerator.createCapturer(name, null) ?: return
-            val helper = SurfaceTextureHelper.create("WardCapture", eglBase!!.eglBaseContext)
+            val ctx = eglBase?.eglBaseContext ?: return
+            val helper = SurfaceTextureHelper.create("WardCapture", ctx)
             surfaceTextureHelper = helper
             val source = f.createVideoSource(capturer.isScreencast)
             capturer.initialize(helper, context, source.capturerObserver)
@@ -770,18 +789,39 @@ class CallManager(private val session: XmppSession) {
         }
     }
 
+    private var iceDisconnectRunnable: Runnable? = null
+    private var endedClearRunnable: Runnable? = null
+
     private fun publish(state: CallUiState) {
         if (state.phase == "ACTIVE" || state.phase == "ENDED") cancelConnectTimeout()
+        endedClearRunnable?.let { handler.removeCallbacks(it) }
+        endedClearRunnable = null
         session.core.setCallState(state.copy(accountId = session.account.id))
+        if (state.phase == "ENDED") {
+            val endedSid = state.sessionId
+            val r = Runnable {
+                endedClearRunnable = null
+                val cur = session.core.call.value
+                if (cur != null && cur.sessionId == endedSid && cur.phase == "ENDED") {
+                    session.core.setCallState(null)
+                }
+            }
+            endedClearRunnable = r
+            handler.postDelayed(r, 3500)
+        }
     }
 
     fun finish() {
+        endedClearRunnable?.let { handler.removeCallbacks(it) }
+        endedClearRunnable = null
         teardown()
         session.core.setCallState(null)
     }
 
     private fun teardown() {
         cancelConnectTimeout()
+        iceDisconnectRunnable?.let { handler.removeCallbacks(it) }
+        iceDisconnectRunnable = null
         initialJingleRunnable?.let { handler.removeCallbacks(it) }
         initialJingleRunnable = null
         runCatching { videoCapturer?.stopCapture() }
@@ -866,15 +906,28 @@ class RawJingleIq(private val jingleXml: String) : IQ("jingle", JingleSdp.NS_JIN
     val xml: String get() = jingleXml
     override fun getIQChildElementBuilder(builder: IQ.IQChildElementXmlStringBuilder): IQ.IQChildElementXmlStringBuilder {
         val open = jingleXml.substringAfter('<')
-        val attrs = open.substringBefore('>')
-        val inner = jingleXml.substringAfter('>').substringBeforeLast("</jingle>")
-        Regex("([a-z]+)=['\"]([^'\"]*)['\"]").findAll(attrs).forEach { m ->
-            if (m.groupValues[1] != "xmlns") builder.attribute(m.groupValues[1], m.groupValues[2])
+        val rawAttrs = open.substringBefore('>')
+        val selfClosing = rawAttrs.endsWith("/")
+        val attrs = if (selfClosing) rawAttrs.dropLast(1) else rawAttrs
+        val inner = if (selfClosing) "" else jingleXml.substringAfter('>').substringBeforeLast("</jingle>", "")
+        Regex("([a-zA-Z0-9:_-]+)=['\"]([^'\"]*)['\"]").findAll(attrs).forEach { m ->
+            if (m.groupValues[1] != "xmlns") builder.attribute(m.groupValues[1], unesc(m.groupValues[2]))
         }
-        builder.rightAngleBracket()
-        builder.append(inner)
+        if (selfClosing) {
+            builder.closeEmptyElement()
+        } else {
+            builder.rightAngleBracket()
+            builder.append(inner)
+        }
         return builder
     }
+
+    private fun unesc(s: String) = s
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
 }
 
 open class SimpleSdpObserver(private val tag: String, private val onFailure: ((String) -> Unit)? = null) : SdpObserver {

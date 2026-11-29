@@ -851,27 +851,29 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                         Button(enabled = password.length >= 6 && !changingPassword, onClick = {
                             changingPassword = true
                             scope.launch {
-                                val serverResult = runCatching {
-                                    withContext(Dispatchers.IO) {
-                                        val conn = vm.core.session(acc.id)?.connection ?: error("Connect this account first")
-                                        org.jivesoftware.smackx.iqregister.AccountManager.getInstance(conn).changePassword(password)
+                                try {
+                                    val serverResult = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            val conn = vm.core.session(acc.id)?.connection ?: error("Connect this account first")
+                                            org.jivesoftware.smackx.iqregister.AccountManager.getInstance(conn).changePassword(password)
+                                        }
                                     }
-                                }
-                                if (serverResult.isFailure) {
+                                    if (serverResult.isFailure) {
+                                        snackbar.showSnackbar("Could not change the password: ${serverResult.exceptionOrNull()?.message ?: "unknown error"}")
+                                        return@launch
+                                    }
+                                    val encrypted = SecretStore.encryptOrNull(password)
+                                    val msg = if (encrypted != null) {
+                                        vm.core.updateAccount(acc.copy(encryptedPassword = encrypted))
+                                        "Password changed"
+                                    } else {
+                                        "Password changed on server, but could not save locally"
+                                    }
+                                    password = ""
+                                    snackbar.showSnackbar(msg)
+                                } finally {
                                     changingPassword = false
-                                    snackbar.showSnackbar("Could not change the password: ${serverResult.exceptionOrNull()?.message ?: "unknown error"}")
-                                    return@launch
                                 }
-                                val encrypted = SecretStore.encryptOrNull(password)
-                                val msg = if (encrypted != null) {
-                                    vm.core.updateAccount(acc.copy(encryptedPassword = encrypted))
-                                    "Password changed"
-                                } else {
-                                    "Password changed on server, but could not save locally"
-                                }
-                                password = ""
-                                changingPassword = false
-                                snackbar.showSnackbar(msg)
                             }
                         }) { Text(if (changingPassword) "Changing…" else "Change password") }
                     }

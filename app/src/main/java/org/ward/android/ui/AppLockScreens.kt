@@ -68,32 +68,37 @@ fun AppUnlockScreen(context: android.content.Context, onUnlocked: () -> Unit) {
         }
         verifying = true
         scope.launch {
-            val ok = withContext(Dispatchers.Default) { AppLockStore.verify(context, secret) }
-            if (ok) {
-                withContext(Dispatchers.IO) { AppLockStore.clearFailures(context) }
-                value = ""
-                pattern = emptyList()
-                error = ""
+            try {
+                val ok = withContext(Dispatchers.Default) { AppLockStore.verify(context, secret) }
+                if (ok) {
+                    withContext(Dispatchers.IO) { AppLockStore.clearFailures(context) }
+                    value = ""
+                    pattern = emptyList()
+                    error = ""
+                    onUnlocked()
+                    return@launch
+                }
+                val failure = withContext(Dispatchers.IO) { AppLockStore.recordFailure(context) }
+                remaining = AppLockStore.lockoutRemaining(context) / 1000L
+                if (type == AppLockStore.PATTERN) pattern = emptyList()
+                if (failure.wipe) {
+                    wiping = true
+                    try {
+                        error = "Too many failed attempts. Removing local keys and message history…"
+                        runCatching { WardCore.get().wipeEncryptionAndHistory() }
+                        withContext(Dispatchers.IO) { AppLockStore.clearFailures(context) }
+                        error = "Too many failed attempts. Local encryption keys and message history were deleted."
+                    } finally {
+                        wiping = false
+                    }
+                } else {
+                    val limit = AppLockStore.maxAttempts(context)
+                    error = "Incorrect ${if (type == AppLockStore.PIN) "PIN" else if (type == AppLockStore.PATTERN) "pattern" else "password"}" +
+                        if (limit > 0) " · ${failure.attempts} of $limit attempts" else ""
+                }
+            } finally {
                 verifying = false
-                onUnlocked()
-                return@launch
             }
-            val failure = withContext(Dispatchers.IO) { AppLockStore.recordFailure(context) }
-            remaining = AppLockStore.lockoutRemaining(context) / 1000L
-            if (type == AppLockStore.PATTERN) pattern = emptyList()
-            if (failure.wipe) {
-                wiping = true
-                error = "Too many failed attempts. Removing local keys and message history…"
-                runCatching { WardCore.get().wipeEncryptionAndHistory() }
-                withContext(Dispatchers.IO) { AppLockStore.clearFailures(context) }
-                error = "Too many failed attempts. Local encryption keys and message history were deleted."
-                wiping = false
-            } else {
-                val limit = AppLockStore.maxAttempts(context)
-                error = "Incorrect ${if (type == AppLockStore.PIN) "PIN" else if (type == AppLockStore.PATTERN) "pattern" else "password"}" +
-                    if (limit > 0) " · ${failure.attempts} of $limit attempts" else ""
-            }
-            verifying = false
         }
     }
 
@@ -372,8 +377,11 @@ private fun VerifyAppLockDialog(
         }
         busy = true
         scope.launch {
-            val ok = withContext(Dispatchers.Default) { AppLockStore.verify(context, secret) }
-            busy = false
+            val ok = try {
+                withContext(Dispatchers.Default) { AppLockStore.verify(context, secret) }
+            } finally {
+                busy = false
+            }
             if (ok) onVerified()
             else {
                 if (isPattern) pattern = emptyList()

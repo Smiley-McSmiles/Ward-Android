@@ -126,9 +126,12 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                 IconButton(enabled = !busy, onClick = {
                     busy = true
                     scope.launch {
-                        vm.core.session(accountId)?.refreshOmemoDevices(jid)
-                        vm.loadDevices(accountId, jid)
-                        busy = false
+                        try {
+                            vm.core.session(accountId)?.refreshOmemoDevices(jid)
+                            vm.loadDevices(accountId, jid)
+                        } finally {
+                            busy = false
+                        }
                     }
                 }) { Icon(Icons.Filled.Refresh, "Refresh device list") }
             }

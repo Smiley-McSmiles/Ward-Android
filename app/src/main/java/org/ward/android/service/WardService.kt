@@ -48,8 +48,22 @@ class WardService : Service() {
         }
         scope.launch {
             core.dao.accounts().collect { accounts ->
-                for (a in accounts) if (a.enabled && core.session(a.id) == null && core.passwordOf(a).isNotBlank()) {
-                    core.connectAccount(a)
+                for (a in accounts) {
+                    val existing = core.session(a.id)
+                    if (a.enabled && (existing == null || !existing.isAlive()) && core.passwordOf(a).isNotBlank()) {
+                        core.connectAccount(a)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                kotlinx.coroutines.delay(30_000L)
+                for (a in core.accountList) {
+                    val existing = core.session(a.id)
+                    if (a.enabled && (existing == null || !existing.isAlive()) && core.passwordOf(a).isNotBlank()) {
+                        core.connectAccount(a)
+                    }
                 }
             }
         }
@@ -119,7 +133,7 @@ class WardService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val text = when {
-            total == 0 -> "Connecting…"
+            total == 0 -> "No accounts configured"
             total == 1 -> "$connected of 1 account connected"
             else -> "$connected of $total accounts connected"
         }

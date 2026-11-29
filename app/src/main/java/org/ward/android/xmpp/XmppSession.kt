@@ -101,7 +101,10 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         @Volatile private var signalOmemoSetupDone = false
     }
 
-    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, e ->
+        core.addXmlLog(account.id, false, "Session coroutine error (${e.javaClass.simpleName}): ${e.message}")
+    }
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     @Volatile private var running = false
     @Volatile var connection: XMPPTCPConnection? = null
         private set
@@ -152,9 +155,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
 
     private fun opt(key: String, def: String = "") = options[key] ?: def
 
+    fun isAlive(): Boolean = running && scope.isActive
+
     fun start() {
         if (running) return
-        if (!scope.isActive) scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        if (!scope.isActive) scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
         running = true
         scope.launch { connectLoop() }
     }

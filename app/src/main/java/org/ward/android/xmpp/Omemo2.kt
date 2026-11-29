@@ -110,7 +110,9 @@ class Omemo2(
 
         /** Ed25519 compressed public key -> Curve25519 u-coordinate hex used by GTK trust files. */
         fun curveFingerprintFromEdHex(hex: String): String {
-            val ed = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            val ed = hex.chunked(2).map {
+                it.toIntOrNull(16)?.toByte() ?: throw IllegalArgumentException("bad Ed25519 hex")
+            }.toByteArray()
             require(ed.size == 32) { "bad Ed25519 key" }
             ed[31] = (ed[31].toInt() and 0x7f).toByte()
             val p = java.math.BigInteger.ONE.shiftLeft(255).subtract(java.math.BigInteger.valueOf(19))
@@ -529,7 +531,7 @@ class Omemo2(
                     override fun handlePublishedItems(event: ItemPublishEvent<Item>) {
                         val ids = event.items.flatMap { item ->
                             val xml = runCatching { item.toXML(XmlEnvironment.EMPTY).toString() }.getOrDefault("")
-                            val doc = parse(xml)
+                            val doc = runCatching { parse(xml) }.getOrNull() ?: return@flatMap emptyList()
                             val nodes = doc.getElementsByTagNameNS(NS, "device")
                             (0 until nodes.length).mapNotNull { i ->
                                 (nodes.item(i) as? Element)?.getAttribute("id")?.toIntOrNull()
@@ -568,7 +570,7 @@ class Omemo2(
                     override fun handlePublishedItems(event: ItemPublishEvent<Item>) {
                         val ids = event.items.flatMap { item ->
                             val xml = runCatching { item.toXML(XmlEnvironment.EMPTY).toString() }.getOrDefault("")
-                            val doc = parse(xml)
+                            val doc = runCatching { parse(xml) }.getOrNull() ?: return@flatMap emptyList()
                             val nodes = doc.getElementsByTagNameNS(NS, "device")
                             (0 until nodes.length).mapNotNull { i ->
                                 (nodes.item(i) as? Element)?.getAttribute("id")?.toIntOrNull()
@@ -751,7 +753,8 @@ class Omemo2(
      */
     fun cleanUpOwnDevices(): OwnDeviceCleanup = synchronized(lock) {
         if (!conn.isConnected) return@synchronized OwnDeviceCleanup(emptyList(), 0, false, "not connected")
-        val ownJid = org.jxmpp.jid.impl.JidCreate.entityBareFrom(account.jid)
+        val ownJid = runCatching { org.jxmpp.jid.impl.JidCreate.entityBareFrom(account.jid) }.getOrNull()
+            ?: return@synchronized OwnDeviceCleanup(emptyList(), 0, false, "invalid account JID")
         val published = try {
             fetchDevices(account.jid, true, strict = true)
         } catch (e: Exception) {
@@ -833,7 +836,7 @@ class Omemo2(
     }
 
     private fun signedPreKey(): SignedPreKeyRecord {
-        val current = signedPreKeys.values.maxByOrNull { it.id }!!
+        val current = signedPreKeys.values.maxByOrNull { it.id } ?: return rotateSignedPreKey()
         return if (System.currentTimeMillis() - current.timestamp > 30L * 86_400_000L) rotateSignedPreKey() else current
     }
 

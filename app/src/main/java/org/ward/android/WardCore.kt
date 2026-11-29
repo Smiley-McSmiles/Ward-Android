@@ -14,6 +14,7 @@ import androidx.media3.transformer.Transformer
 import android.provider.OpenableColumns
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,7 @@ import org.ward.android.util.Colors
 import org.ward.android.util.JidUtil
 import org.ward.android.util.SecretStore
 import org.ward.android.xmpp.*
+import org.ward.android.xmpp.JingleIqs
 import org.ward.android.xmpp.initExtensionProviders
 import java.io.File
 import java.net.URL
@@ -41,7 +43,10 @@ class WardCore private constructor(val context: Context) {
     val dao = db.dao()
     val settings = SettingsStore(context)
     val gson = Gson()
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, e ->
+        android.util.Log.e("WardCore", "Uncaught coroutine exception", e)
+    }
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val sessions = ConcurrentHashMap<Long, XmppSession>()
     private val downloadJobs = ConcurrentHashMap<String, Deferred<File?>>()
     private val _states = MutableStateFlow<Map<Long, ConnectionState>>(emptyMap())
@@ -61,8 +66,38 @@ class WardCore private constructor(val context: Context) {
 
     init {
         initExtensionProviders()
+        JingleIqs.registerProvider()
+        scope.launch { sweepStalePendingFiles() }
         scope.launch { dao.accounts().collect { accountList = it; recalcUnread() } }
         scope.launch { dao.chats().collect { c -> _unread.value = c.sumOf { it.unread } } }
+    }
+
+    private suspend fun sweepStalePendingFiles() {
+        runCatching {
+            val stale = dao.pendingOutgoingFiles()
+            for (msg in stale) {
+                if (!msg.attachmentsJson.contains("\"pending\"")) continue
+                val listType = object : com.google.gson.reflect.TypeToken<List<Map<String, Any?>>>() {}.type
+                val atts: List<Map<String, Any?>> = runCatching {
+                    gson.fromJson<List<Map<String, Any?>>>(msg.attachmentsJson, listType)
+                }.getOrNull() ?: emptyList()
+                val cleaned = atts.map { att ->
+                    val local = att["local"]?.toString()
+                    if (!local.isNullOrBlank()) {
+                        val f = File(local)
+                        if (f.exists() && f.absolutePath.startsWith(context.cacheDir.absolutePath)) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                    att - "pending"
+                }
+                dao.updateMessage(msg.copy(
+                    status = -1,
+                    error = "Upload interrupted",
+                    attachmentsJson = gson.toJson(cleaned),
+                ))
+            }
+        }
     }
 
     private suspend fun recalcUnread() {

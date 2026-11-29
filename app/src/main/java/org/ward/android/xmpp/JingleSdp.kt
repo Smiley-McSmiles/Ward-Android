@@ -58,7 +58,10 @@ object JingleSdp {
         val start = xml.indexOf("<jingle")
         if (start < 0) return null
         val end = xml.indexOf("</jingle>", start)
-        return if (end >= 0) xml.substring(start, end + 9) else xml.substring(start)
+        if (end >= 0) return xml.substring(start, end + 9)
+        val openEnd = xml.indexOf('>', start)
+        return if (openEnd > start && xml[openEnd - 1] == '/') xml.substring(start, openEnd + 1)
+        else xml.substring(start)
     }
 
     fun jingleToSdp(jingleXmlFull: String, answering: Boolean): String? = runCatching {

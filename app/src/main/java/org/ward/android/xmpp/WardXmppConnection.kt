@@ -17,18 +17,22 @@ class WardXmppConnection(
     configuration: XMPPTCPConnectionConfiguration,
     private val onMalformedStanza: (String) -> Unit = {},
 ) : XMPPTCPConnection(configuration) {
+    init {
+        // Prevent Smack's default ExceptionThrowingCallback from tearing down the stream on one bad stanza.
+        setParsingExceptionCallback { exception ->
+            val msg = exception?.parsingException?.message ?: exception?.toString() ?: "ParsingException"
+            onMalformedStanza("Ignored unparseable incoming stanza: $msg")
+        }
+    }
+
     override fun parseAndProcessStanza(parser: XmlPullParser) {
         val depth = parser.depth
         try {
             super.parseAndProcessStanza(parser)
-        } catch (e: NullPointerException) {
+        } catch (e: Exception) {
             val raw = runCatching { PacketParserUtils.parseContentDepth(parser, depth).toString() }.getOrNull()
-            onMalformedStanza("Ignored malformed incoming stanza: ${e.message ?: "NullPointerException"}" +
+            onMalformedStanza("Ignored malformed incoming stanza (${e.javaClass.simpleName}): ${e.message ?: "unknown"}" +
                 if (raw.isNullOrBlank()) "" else "\n$raw")
-            runCatching { ParserUtils.forwardToEndTagOfDepth(parser, depth) }
-        } catch (e: org.jxmpp.stringprep.XmppStringprepException) {
-            // A bad JID in one stanza must not tear down the whole connection.
-            onMalformedStanza("Ignored stanza with an invalid JID: ${e.message}")
             runCatching { ParserUtils.forwardToEndTagOfDepth(parser, depth) }
         }
     }

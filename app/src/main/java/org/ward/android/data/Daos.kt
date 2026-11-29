@@ -35,6 +35,7 @@ interface WardDao {
 
     @Query("SELECT * FROM messages WHERE chatId=:chatId ORDER BY timestamp ASC, id ASC") fun messages(chatId: Long): Flow<List<MessageEntity>>
     @Query("SELECT * FROM messages WHERE chatId=:chatId ORDER BY timestamp DESC, id DESC LIMIT :limit") suspend fun messagesNow(chatId: Long, limit: Int = 500): List<MessageEntity>
+    @Query("SELECT * FROM messages WHERE status = 0 AND direction = 1 AND kind = 'file'") suspend fun pendingOutgoingFiles(): List<MessageEntity>
     @Query("SELECT * FROM messages WHERE chatId=:chatId ORDER BY timestamp DESC, id DESC LIMIT 1") suspend fun lastMessage(chatId: Long): MessageEntity?
     @Query("SELECT * FROM messages WHERE id=:id") suspend fun message(id: Long): MessageEntity?
     @Query("SELECT * FROM messages WHERE chatId=:chatId AND (stanzaId=:ref OR originId=:ref) LIMIT 1") suspend fun findByRef(chatId: Long, ref: String): MessageEntity?
