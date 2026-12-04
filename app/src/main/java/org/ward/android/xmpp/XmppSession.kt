@@ -2210,11 +2210,21 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                             timestampOverride = delay)
                     }
                 }
+            } else if (raw.contains(Ns.PQ)) {
+                val c = pq?.decrypt(msg, raw)
+                if (c != null && !c.empty) {
+                    scope.launch {
+                        for (child in c.children) msg.addExtension(child)
+                        processMessage(msg, directionOverride = null, decryptedBody = c.body,
+                            senderDevice = c.deviceId, trust = c.trust, encrypted = "pq",
+                            timestampOverride = delay)
+                    }
+                }
             } else if (decrypted != null && i < decrypted.size && decrypted[i].isOmemoMessage) {
                 val d = decrypted[i].omemoMessage
                 processMessage(msg, directionOverride = null, decryptedBody = d.body,
                     senderDevice = d.senderDevice.deviceId.toLong(), encrypted = "omemo", timestampOverride = delay)
-            } else if (msg.ext("encrypted", Ns.OMEMO) != null) {
+            } else if (raw.contains(Ns.OMEMO) || msg.ext("encrypted", Ns.OMEMO) != null) {
                 // A legacy OMEMO stanza we could not open for this device. Its body is only the
                 // sender's plaintext fallback ("This message is encrypted with OMEMO..."), so
                 // treating it as a message would fill the chat with that line.
@@ -2331,9 +2341,17 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     for (child in c.children) msg.addExtension(child)
                     processGroupMessage(muc, msg, c.body, c.deviceId.toLong(), "omemo2", selfNick)
                 }
+            } else if (raw.contains(Ns.PQ)) {
+                val c = pq?.decrypt(msg, raw)
+                if (c != null && !c.empty) {
+                    for (child in c.children) msg.addExtension(child)
+                    processGroupMessage(muc, msg, c.body, c.deviceId, "pq", selfNick)
+                }
             } else if (decrypted != null && i < decrypted.size && decrypted[i].isOmemoMessage) {
                 val d = decrypted[i].omemoMessage
                 processGroupMessage(muc, msg, d.body, d.senderDevice.deviceId.toLong(), "omemo", selfNick)
+            } else if (raw.contains(Ns.OMEMO) || msg.ext("encrypted", Ns.OMEMO) != null) {
+                return@forEachIndexed
             } else {
                 processGroupMessage(muc, msg, selfNick = selfNick)
             }
