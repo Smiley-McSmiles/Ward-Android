@@ -651,6 +651,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         getExtensionElement("sent", Ns.CARBONS) != null || getExtensionElement("received", Ns.CARBONS) != null ||
             getExtensionElement("result", Ns.MAM) != null
 
+    private fun hasEncryptedElement(raw: String, ns: String): Boolean =
+        raw.contains(ns) && Regex("<encrypted\\b[^>]*xmlns=['\"]${Regex.escape(ns)}['\"]").containsMatchIn(raw)
+
     private fun setupMessageListeners(conn: XMPPConnection) {
         conn.addAsyncStanzaListener({ stanza ->
             try {
@@ -673,13 +676,15 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     // message. The carbon listener below and syncMam handle the inner message;
                     // decrypting the wrapper here used up its OMEMO keys before they got to it.
                     if (stanza.isForwardingWrapper()) return@addAsyncStanzaListener
+                    if (stanza.type == Message.Type.headline || stanza.type == Message.Type.error) return@addAsyncStanzaListener
                     val raw = stanza.toXML(XmlEnvironment.EMPTY).toString()
+                    if (raw.contains("http://jabber.org/protocol/pubsub#event")) return@addAsyncStanzaListener
                     if (raw.contains("urn:xmpp:jingle-message:0")) {
                         call.onJmi(stanza, raw)
                         return@addAsyncStanzaListener
                     }
-                    val envelope2 = raw.contains("urn:xmpp:omemo:2")
-                    val envelopePq = raw.contains(Ns.PQ)
+                    val envelope2 = hasEncryptedElement(raw, Ns.OMEMO2)
+                    val envelopePq = hasEncryptedElement(raw, Ns.PQ)
                     val pgp = stanza.ext("openpgp", Ns.OPENPGP) != null
                     val enc = stanza.getExtensionElement("encrypted", Ns.OMEMO) != null || envelope2 || envelopePq || pgp
                     if (!envelope2 && !envelopePq && !pgp && stanza.getExtensionElement("encrypted", Ns.OMEMO) != null) {
@@ -720,8 +725,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     val raw = carbonCopy.toXML(XmlEnvironment.EMPTY).toString()
                     when {
                         raw.contains("urn:xmpp:jingle-message:0") -> call.onJmiCarbon(dir == 1, carbonCopy, raw)
-                        raw.contains(Ns.PQ) -> scope.launch { processPq(carbonCopy, dir, raw) }
-                        raw.contains("urn:xmpp:omemo:2") -> scope.launch { processOmemo2(carbonCopy, dir, raw) }
+                        hasEncryptedElement(raw, Ns.PQ) -> scope.launch { processPq(carbonCopy, dir, raw) }
+                        hasEncryptedElement(raw, Ns.OMEMO2) -> scope.launch { processOmemo2(carbonCopy, dir, raw) }
                         // legacy OMEMO copies arrive through OmemoMessageListener.onOmemoCarbonCopyReceived
                         carbonCopy.getExtensionElement("encrypted", Ns.OMEMO) != null -> Unit
                         carbonCopy.ext("openpgp", Ns.OPENPGP) != null -> if (dir == 0) scope.launch { processPgp(carbonCopy) }
@@ -1232,10 +1237,13 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     private suspend fun saveUnreadablePq(msg: Message, direction: Int? = null) {
+        if (msg.type == Message.Type.headline || msg.type == Message.Type.error) return
         val from = msg.from?.asEntityBareJidIfPossible()?.toString() ?: return
         val peer = if (direction == 1 || from == account.jid) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
         if (peer == account.jid) return
         val chat = core.ensureChat(account.id, peer, "chat")
+        val ref = msg.stanzaId ?: msg.ext("origin-id", Ns.SID)?.getAttributeValue("id")
+        if (!ref.isNullOrBlank() && core.dao.findByRef(chat.id, ref) != null) return
         val id = msg.stanzaId ?: JidUtil.randomId()
         val e = MessageEntity(chatId = chat.id, stanzaId = id, originId = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id") ?: "",
             sender = from, senderJid = from, senderName = (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
@@ -2201,7 +2209,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val msg = f.forwardedStanza
             val delay = f.delayInformation?.stamp?.time ?: System.currentTimeMillis()
             val raw = msg.toXML(XmlEnvironment.EMPTY).toString()
-            if (raw.contains("urn:xmpp:omemo:2")) {
+            if (hasEncryptedElement(raw, Ns.OMEMO2)) {
                 val c = omemo2?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     scope.launch {
@@ -2211,7 +2219,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                             timestampOverride = delay)
                     }
                 }
-            } else if (raw.contains(Ns.PQ)) {
+            } else if (hasEncryptedElement(raw, Ns.PQ)) {
                 val c = pq?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     scope.launch {
@@ -2335,13 +2343,13 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         forwarded.forEachIndexed { i, f ->
             val msg = f.forwardedStanza
             val raw = msg.toXML(XmlEnvironment.EMPTY).toString()
-            if (raw.contains("urn:xmpp:omemo:2")) {
+            if (hasEncryptedElement(raw, Ns.OMEMO2)) {
                 val c = omemo2?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     for (child in c.children) msg.addExtension(child)
                     processGroupMessage(muc, msg, c.body, c.deviceId.toLong(), "omemo2", selfNick)
                 }
-            } else if (raw.contains(Ns.PQ)) {
+            } else if (hasEncryptedElement(raw, Ns.PQ)) {
                 val c = pq?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     for (child in c.children) msg.addExtension(child)
