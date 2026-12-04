@@ -585,7 +585,13 @@ fun ChatScreen(vm: AppViewModel) {
             }
         },
         bottomBar = {
+            val encButtonHex = when (vm.core.effectiveEncryption(c)) {
+                "pq", "pqxdh", "spqr" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
+                "omemo", "omemo2", "omemo-legacy", "pgp" -> vm.settings.string("appearance.bubble_color_omemo", "#3A944A")
+                else -> vm.settings.string("appearance.bubble_color_plain", "#E01B24")
+            }
             Composer(chat = c, text = text, onText = { text = it },
+                encryptionColor = parseColor(encButtonHex),
                 replyTo = replyTo, editing = editing,
                 onCancelReply = { replyTo = null; editing = null; text = c.draft },
                 onSend = {
@@ -1092,6 +1098,7 @@ data class VoiceUiState(
 fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: MessageEntity?, editing: MessageEntity?,
              onCancelReply: () -> Unit, onSend: () -> Unit, onAttach: () -> Unit,
              onEmoji: () -> Unit = {},
+             encryptionColor: Color = MaterialTheme.colorScheme.primary,
              sendWithEnter: Boolean = true,
              pending: List<PendingAttachment> = emptyList(),
              onRemovePending: (PendingAttachment) -> Unit = {},
@@ -1185,12 +1192,12 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
                 }
                 Spacer(Modifier.width(8.dp))
                 val actionContainer by animateColorAsState(
-                    targetValue = if (hasContent) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.primaryContainer,
+                    targetValue = if (hasContent) encryptionColor
+                    else androidx.compose.ui.graphics.lerp(MaterialTheme.colorScheme.surfaceContainerHigh, encryptionColor, 0.35f),
                     animationSpec = tween(180), label = "composerActionContainer")
                 val actionContent by animateColorAsState(
-                    targetValue = if (hasContent) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.onPrimaryContainer,
+                    targetValue = if (hasContent) Color.White
+                    else MaterialTheme.colorScheme.onSurface,
                     animationSpec = tween(180), label = "composerActionContent")
                 FilledIconButton(onClick = { if (hasContent) onSend() else onVoiceClick() },
                     modifier = Modifier.size(52.dp), shape = CircleShape,
