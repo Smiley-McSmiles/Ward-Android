@@ -870,7 +870,8 @@ fun encryptionLabel(c: ChatEntity): String = when (c.encryption) {
     "off" -> "Not encrypted"
     "pgp" -> "Encrypted with OpenPGP"
     "omemo2" -> "Encrypted with OMEMO 2"
-    else -> "Encrypted with OMEMO"
+    "pq", "pqxdh", "spqr" -> "Encrypted with Ward PQ"
+    else -> "Encrypted with Ward PQ / OMEMO"
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -895,7 +896,29 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
     LaunchedEffect(m.id) { if (animateIn) enter.animateTo(1f, androidx.compose.animation.core.tween(220)) }
     val bubble = layout == "bubbles"
     val name = if (chat.isGroup) m.senderName else if (outgoing) "You" else (contact?.name ?: m.senderName)
-    val color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else wardPanelColor()
+    val encKind = m.encryption.ifBlank {
+        if (outgoing) vm.core.effectiveEncryption(chat) else ""
+    }
+    val tintHex = when (encKind) {
+        "pq", "pqxdh", "spqr" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
+        "omemo", "omemo2", "omemo-legacy" -> vm.settings.string("appearance.bubble_color_omemo", "#3A944A")
+        else -> vm.settings.string("appearance.bubble_color_plain", "#E01B24")
+    }
+    val settledOutgoing = androidx.compose.ui.graphics.lerp(
+        MaterialTheme.colorScheme.background,
+        MaterialTheme.colorScheme.onBackground,
+        0.10f
+    )
+    val receivedColor = androidx.compose.ui.graphics.lerp(wardPanelColor(), parseColor(tintHex), 0.16f)
+    val freshSend = remember(m.id) { outgoing && System.currentTimeMillis() - m.timestamp < 3000 }
+    var fadeStarted by remember(m.id) { mutableStateOf(false) }
+    LaunchedEffect(m.id) { if (freshSend) fadeStarted = true }
+    val encFlashColor = androidx.compose.ui.graphics.lerp(settledOutgoing, parseColor(tintHex), 0.55f)
+    val color by animateColorAsState(
+        targetValue = if (!outgoing) receivedColor else if (freshSend && !fadeStarted) encFlashColor else settledOutgoing,
+        animationSpec = tween(durationMillis = 2500),
+        label = "bubbleColorFade"
+    )
     Row(modifier.fillMaxWidth()
             .graphicsLayer { alpha = enter.value; translationY = (1f - enter.value) * 45f }
             .padding(horizontal = 10.dp, vertical = if (grouping || compact) 1.dp else 5.dp),
@@ -2072,7 +2095,7 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
             val choices = if (chat.isGroup) {
                 listOf("default" to "Default (OMEMO)", "off" to "Off")
             } else {
-                listOf("default" to "Default (OMEMO)", "omemo2" to "OMEMO 2", "off" to "Off") +
+                listOf("default" to "Default", "pq" to "Ward PQ", "omemo2" to "OMEMO 2", "off" to "Off") +
                     if (vm.settings.bool("pgp.enabled")) listOf("pgp" to "OpenPGP") else emptyList()
             }
             Text("Encryption", style = MaterialTheme.typography.labelLarge)

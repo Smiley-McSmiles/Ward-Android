@@ -33,6 +33,7 @@ object Ns {
     const val SPOILER = "urn:xmpp:spoiler:0"
     const val OMEMO2 = "urn:xmpp:omemo:2"
     const val OMEMO = "eu.siacs.conversations.axolotl"
+    const val PQ = "urn:ward:pq:0"
     const val OPENPGP = "urn:xmpp:openpgp:0"
     const val EME = "urn:xmpp:eme:0"
     const val MUC_USER = "http://jabber.org/protocol/muc#user"
@@ -65,7 +66,7 @@ fun initExtensionProviders() {
         Ns.RETRACT_0 to "retract", Ns.FASTEN to "apply-to", Ns.MODERATE to "moderate",
         Ns.SFS to "file-sharing", Ns.FILE to "file", Ns.THUMBS to "thumbnail", Ns.HASHES to "hash",
         Ns.REFERENCE to "reference", Ns.SPOILER to "spoiler", Ns.OCCUPANT_ID to "occupant-id",
-        Ns.EME to "encryption", Ns.OPENPGP to "openpgp", Ns.OMEMO2 to "encrypted"
+        Ns.EME to "encryption", Ns.OPENPGP to "openpgp", Ns.OMEMO2 to "encrypted", Ns.PQ to "encrypted"
     )
     for ((ns, name) in namespaces) {
         if (ProviderManager.getExtensionProvider(name, ns) == null) {

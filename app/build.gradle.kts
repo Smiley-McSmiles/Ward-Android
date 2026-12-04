@@ -12,8 +12,8 @@ android {
         applicationId = "org.ward.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.1.1"
+        versionCode = 15
+        versionName = "1.2.0"
         vectorDrawables.useSupportLibrary = true
     }
     buildTypes {
@@ -95,6 +95,7 @@ dependencies {
     implementation("im.dino:curve25519-android:0.5.1")
     implementation("im.conversations.webrtc:webrtc-android:129.0.0")
     implementation("org.pgpainless:pgpainless-core:1.7.6")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     implementation("org.jxmpp:jxmpp-jid:1.0.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

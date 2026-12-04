@@ -1,0 +1,572 @@
+package org.ward.android.xmpp
+
+import com.google.gson.Gson
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.jivesoftware.smack.XMPPConnection
+import org.jivesoftware.smack.packet.IQ
+import org.jivesoftware.smack.packet.Message
+import org.jivesoftware.smack.packet.StanzaBuilder
+import org.jivesoftware.smack.packet.XmlEnvironment
+import org.jivesoftware.smackx.pubsub.Item
+import org.jivesoftware.smackx.pubsub.ItemPublishEvent
+import org.jivesoftware.smackx.pubsub.PubSubManager
+import org.jivesoftware.smackx.pubsub.listener.ItemEventListener
+import org.jivesoftware.smackx.pubsub.packet.PubSub
+import org.jivesoftware.smackx.pubsub.packet.PubSubNamespace
+import org.w3c.dom.Element
+import org.ward.android.WardCore
+import org.ward.android.data.AccountEntity
+import org.ward.android.data.DeviceEntity
+import org.xml.sax.InputSource
+import java.io.File
+import java.io.StringReader
+import java.security.SecureRandom
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import javax.xml.parsers.DocumentBuilderFactory
+
+class PqNoPeerDevicesException(message: String) : Exception(message)
+class PqOnlyThisDeviceException(message: String) : Exception(message)
+
+/**
+ * Ward PQ (PQXDH + SPQR) E2E service on Android (`urn:ward:pq:0`), interoperable with Ward GTK.
+ */
+class PqService(
+    private val core: WardCore,
+    private val account: AccountEntity,
+    private val conn: XMPPConnection,
+) {
+    companion object {
+        const val NS = "urn:ward:pq:0"
+        const val DEVICES = "urn:ward:pq:0:devices"
+        const val BUNDLES = "urn:ward:pq:0:bundles:"
+        const val PUBSUB = "http://jabber.org/protocol/pubsub"
+        const val SCE = "urn:xmpp:sce:1"
+        const val EME_NAME = "Ward PQ"
+        const val FALLBACK_BODY =
+            "This message is encrypted with Ward PQ (PQXDH+SPQR). Your app does not support it, or this device was not added."
+        private const val MIN_PRE_KEYS = 25
+        private const val TARGET_PRE_KEYS = 100
+        private const val SPK_ROTATE_MS = 7L * 24 * 60 * 60 * 1000
+    }
+
+    data class Disk(
+        var identity: PqCrypto.IdentityState? = null,
+        var lastSpkRotation: Long = 0L,
+        val deviceLists: MutableMap<String, List<Long>> = mutableMapOf(),
+        val deviceLabels: MutableMap<String, Map<Long, String>> = mutableMapOf(),
+        val sessions: MutableMap<String, PqCrypto.SessionState> = mutableMapOf(),
+    )
+
+    data class DecryptedContent(
+        val body: String,
+        val children: List<org.jivesoftware.smack.packet.ExtensionElement>,
+        val deviceId: Long,
+        val trust: String,
+        val empty: Boolean,
+    )
+
+    private val lock = Any()
+    private val gson = Gson()
+    private val rng = SecureRandom()
+    private val file = File(File(File(core.context.filesDir, "pq"), account.id.toString()), "state.json")
+    private var disk: Disk = loadOrCreate()
+    private var published = false
+    private val watched = HashSet<String>()
+
+    val deviceId: Long
+        get() = disk.identity!!.deviceId
+
+    val fingerprint: String
+        get() = disk.identity!!.fingerprint
+
+    private fun loadOrCreate(): Disk {
+        file.parentFile?.mkdirs()
+        if (file.exists()) {
+            runCatching { gson.fromJson(file.readText(), Disk::class.java) }.getOrNull()?.let { d ->
+                if (d.identity != null) return d
+            }
+        }
+        val devId = (rng.nextInt(Int.MAX_VALUE - 1) + 1).toLong()
+        val (id, _) = PqCrypto.initIdentity(devId, account.jid, TARGET_PRE_KEYS, TARGET_PRE_KEYS)
+        return Disk(identity = id, lastSpkRotation = System.currentTimeMillis()).also { saveDisk(it) }
+    }
+
+    private fun saveDisk(d: Disk = disk) {
+        runCatching {
+            val tmp = File(file.parentFile, "state.json.tmp")
+            tmp.writeText(gson.toJson(d))
+            tmp.renameTo(file)
+        }
+    }
+
+    fun hasPeerDevices(jid: String): Boolean = synchronized(lock) {
+        val devs = disk.deviceLists[jid] ?: return false
+        if (jid == account.jid) devs.any { it != deviceId } else devs.isNotEmpty()
+    }
+
+    fun publish(): Boolean = synchronized(lock) {
+        val id = disk.identity ?: return false
+        val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))
+        // Publish bundle
+        val bundle = PqCrypto.exportBundle(id, account.jid)
+        val bundleXml = buildBundleXml(bundle)
+        publishPepItem(mgr, "$BUNDLES${id.deviceId}", "current", bundleXml)
+
+        // Ensure own device is in device list
+        val existing = fetchDevicesFromServer(account.jid)
+        val merged = (existing + id.deviceId).distinct()
+        if (merged != existing || !published) {
+            val labels = disk.deviceLabels[account.jid].orEmpty()
+            val devXml = buildDeviceListXml(merged, labels)
+            publishPepItem(mgr, DEVICES, "current", devXml)
+            disk.deviceLists[account.jid] = merged
+            saveDisk()
+        }
+        published = true
+        true
+    }
+
+    fun watchOwnDeviceList() {
+        watchDeviceList(account.jid)
+    }
+
+    fun watchDeviceList(jid: String) {
+        synchronized(lock) { if (!watched.add(jid)) return }
+        runCatching {
+            val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(jid))
+            val node = mgr.getLeafNode(DEVICES)
+            node.addItemEventListener(ItemEventListener<Item> { ev: ItemPublishEvent<Item> ->
+                val raw = ev.items.firstOrNull()?.toXML(XmlEnvironment.EMPTY)?.toString() ?: return@ItemEventListener
+                val parsed = parseDeviceListXml(raw) ?: return@ItemEventListener
+                synchronized(lock) {
+                    disk.deviceLists[jid] = parsed.first
+                    disk.deviceLabels[jid] = parsed.second
+                    saveDisk()
+                    if (jid == account.jid && deviceId !in parsed.first) {
+                        published = false
+                        core.scope.launch(Dispatchers.IO) { runCatching { publish() } }
+                    }
+                }
+                syncDeviceRows(jid, parsed.first, parsed.second)
+            })
+        }
+    }
+
+    fun fetchDevices(jid: String, refresh: Boolean = false): List<Long> {
+        synchronized(lock) {
+            if (!refresh) {
+                disk.deviceLists[jid]?.let { return it }
+            }
+        }
+        val fetched = fetchDevicesFromServer(jid)
+        synchronized(lock) {
+            if (fetched.isNotEmpty() || !disk.deviceLists.containsKey(jid)) {
+                disk.deviceLists[jid] = fetched
+                saveDisk()
+            }
+            return disk.deviceLists[jid] ?: emptyList()
+        }
+    }
+
+    private fun fetchDevicesFromServer(jid: String): List<Long> = runCatching {
+        val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(jid))
+        val node = mgr.getLeafNode(DEVICES)
+        val items = node.getItems<Item>(1)
+        val xml = items.firstOrNull()?.toXML(XmlEnvironment.EMPTY)?.toString() ?: return emptyList()
+        val parsed = parseDeviceListXml(xml) ?: return emptyList()
+        synchronized(lock) {
+            disk.deviceLabels[jid] = parsed.second
+        }
+        syncDeviceRows(jid, parsed.first, parsed.second)
+        parsed.first
+    }.getOrDefault(emptyList())
+
+    private fun fetchBundle(jid: String, devId: Long): PqCrypto.PublicBundle? = runCatching {
+        val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(jid))
+        val node = mgr.getLeafNode("$BUNDLES$devId")
+        val items = node.getItems<Item>(1)
+        val xml = items.firstOrNull()?.toXML(XmlEnvironment.EMPTY)?.toString() ?: return null
+        parseBundleXml(xml)
+    }.getOrNull()
+
+    private fun ensureSession(jid: String, devId: Long): String? {
+        val key = "$jid:$devId"
+        disk.sessions[key]?.let { return it.primary.peerFingerprint }
+        val bundle = fetchBundle(jid, devId) ?: return null
+        val id = disk.identity ?: return null
+        val (sess, fp) = runCatching {
+            PqCrypto.initSession(id, account.jid, jid, devId, bundle)
+        }.getOrNull() ?: return null
+        disk.sessions[key] = sess
+        saveDisk()
+        upsertDeviceTrust(jid, devId, fp)
+        return fp
+    }
+
+    fun encryptContent(toBare: String, contentXml: String, recipientJids: List<String> = listOf(toBare)): String =
+        synchronized(lock) {
+            if (!published) publish()
+            val id = disk.identity ?: error("PQ identity missing")
+            val targets = mutableListOf<PqCrypto.TargetInput>()
+            var peerCount = 0
+            for (rj in recipientJids.distinct()) {
+                for (dev in fetchDevices(rj, refresh = !hasPeerDevices(rj))) {
+                    if (rj == account.jid && dev == deviceId) continue
+                    val fp = ensureSession(rj, dev) ?: continue
+                    val trust = currentTrust(rj, dev, fp)
+                    if (trust == "distrusted") continue
+                    if (core.settings.string("encryption.trust", "btbv") == "manual" && trust == "undecided") continue
+                    targets.add(PqCrypto.TargetInput(rj, dev))
+                    peerCount++
+                }
+            }
+            if (peerCount == 0) {
+                if (toBare == account.jid) throw PqOnlyThisDeviceException("Only this PQ device exists")
+                throw PqNoPeerDevicesException("Contact has no Ward PQ devices")
+            }
+            if (account.jid !in recipientJids) {
+                for (dev in fetchDevices(account.jid)) {
+                    if (dev == deviceId) continue
+                    val fp = ensureSession(account.jid, dev) ?: continue
+                    if (currentTrust(account.jid, dev, fp) == "distrusted") continue
+                    targets.add(PqCrypto.TargetInput(account.jid, dev))
+                }
+            }
+            val sceBytes = buildSceEnvelope(contentXml, toBare, account.jid).toByteArray(Charsets.UTF_8)
+            val out = PqCrypto.encryptMessages(id, disk.sessions, account.jid, sceBytes, targets)
+            disk.sessions.putAll(out.updatedSessions)
+            saveDisk()
+            buildEncryptedXml(id.deviceId, out.envelopes, out.payloadB64)
+        }
+
+    fun decrypt(msg: Message, rawXml: String): DecryptedContent? = synchronized(lock) {
+        val id = disk.identity ?: return null
+        val fromBare = msg.from?.asEntityBareJidIfPossible()?.toString() ?: return null
+        val parsed = parseEncryptedXml(rawXml) ?: return null
+        val sid = parsed.sid
+        val mine = parsed.keys.firstOrNull { it.jid == account.jid && it.rid == id.deviceId } ?: return null
+        val sessKey = "$fromBare:$sid"
+        val existingSess = disk.sessions[sessKey]
+        val res = runCatching {
+            PqCrypto.decryptMessage(
+                id, existingSess, account.jid, fromBare, sid,
+                mine.kex, mine.envelopeB64, parsed.payloadB64,
+            )
+        }.getOrElse { e ->
+            core.addXmlLog(account.id, false, "PQ decrypt failed from $fromBare:$sid: ${e.message}")
+            return null
+        }
+        disk.sessions[sessKey] = res.session
+        val rotateDue = System.currentTimeMillis() - disk.lastSpkRotation > SPK_ROTATE_MS
+        val (newBundle, changed) = PqCrypto.rotatePrekeys(
+            id, account.jid,
+            MIN_PRE_KEYS, TARGET_PRE_KEYS,
+            MIN_PRE_KEYS, TARGET_PRE_KEYS,
+            rotateDue, rotateDue,
+        )
+        if (rotateDue) disk.lastSpkRotation = System.currentTimeMillis()
+        saveDisk()
+        if (changed) {
+            core.scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))
+                    publishPepItem(mgr, "$BUNDLES${id.deviceId}", "current", buildBundleXml(newBundle))
+                }
+            }
+        }
+        val trust = upsertDeviceTrust(fromBare, sid, res.senderFingerprint)
+        if (res.plaintextBytes == null) {
+            // Empty key-exchange message
+            return DecryptedContent("", emptyList(), sid, trust, empty = true)
+        }
+        val sce = parseSceEnvelope(res.plaintextBytes, expectedFrom = fromBare) ?: return null
+        DecryptedContent(sce.first, sce.second, sid, trust, empty = false)
+    }
+
+    private fun findDeviceSync(jid: String, devId: Long): DeviceEntity? = runCatching {
+        kotlinx.coroutines.runBlocking {
+            core.dao.devicesOnce(account.id, jid).firstOrNull { it.deviceId == devId && it.protocol == "pq" }
+        }
+    }.getOrNull()
+
+    private fun currentTrust(jid: String, devId: Long, fp: String): String {
+        val existing = findDeviceSync(jid, devId)
+        if (existing != null) return existing.trust
+        return if (core.settings.string("encryption.trust", "btbv") == "manual") "undecided" else "trusted"
+    }
+
+    private fun upsertDeviceTrust(jid: String, devId: Long, fp: String): String {
+        val now = System.currentTimeMillis()
+        val cur = findDeviceSync(jid, devId)
+        val trust = cur?.trust ?: if (core.settings.string("encryption.trust", "btbv") == "manual") "undecided" else "trusted"
+        core.scope.launch(Dispatchers.IO) {
+            runCatching {
+                core.dao.insertDevice(
+                    DeviceEntity(
+                        accountId = account.id,
+                        jid = jid,
+                        deviceId = devId,
+                        fingerprint = fp,
+                        label = cur?.label ?: "",
+                        trust = trust,
+                        active = true,
+                        own = jid == account.jid,
+                        thisDevice = jid == account.jid && devId == deviceId,
+                        versions = "Ward PQ",
+                        firstSeen = cur?.firstSeen ?: now,
+                        lastUsed = now,
+                        kind = "pq",
+                        protocol = "pq",
+                    )
+                )
+            }
+        }
+        return trust
+    }
+
+    private fun syncDeviceRows(jid: String, ids: List<Long>, labels: Map<Long, String>) {
+        val now = System.currentTimeMillis()
+        core.scope.launch(Dispatchers.IO) {
+            runCatching {
+                val existing = core.dao.devicesOnce(account.id, jid).filter { it.protocol == "pq" }.associateBy { it.deviceId }
+                for (id in ids) {
+                    val cur = existing[id]
+                    val trust = cur?.trust ?: if (core.settings.string("encryption.trust", "btbv") == "manual") "undecided" else "trusted"
+                    core.dao.insertDevice(
+                        DeviceEntity(
+                            accountId = account.id,
+                            jid = jid,
+                            deviceId = id,
+                            fingerprint = cur?.fingerprint ?: "",
+                            label = labels[id] ?: cur?.label ?: "",
+                            trust = trust,
+                            active = true,
+                            own = jid == account.jid,
+                            thisDevice = jid == account.jid && id == deviceId,
+                            versions = "Ward PQ",
+                            firstSeen = cur?.firstSeen ?: now,
+                            lastUsed = cur?.lastUsed ?: 0L,
+                            kind = "pq",
+                            protocol = "pq",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ XML helpers
+    private fun publishPepItem(mgr: PubSubManager, nodeId: String, itemId: String, payloadXml: String) {
+        val ps = PubSub(conn.user.asBareJid(), IQ.Type.set, PubSubNamespace.basic)
+        val xml = "<publish node='${esc(nodeId)}'><item id='${esc(itemId)}'>$payloadXml</item></publish>" +
+            "<publish-options xmlns='$PUBSUB'><x xmlns='jabber:x:data' type='submit'>" +
+            "<field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>" +
+            "<field var='pubsub#access_model'><value>open</value></field>" +
+            "<field var='pubsub#persist_items'><value>true</value></field>" +
+            "<field var='pubsub#max_items'><value>1</value></field>" +
+            "</x></publish-options>"
+        ps.addExtension(RawExtension("publish", PUBSUB, xml))
+        conn.sendIqRequestAndWaitForResponse<IQ>(ps)
+    }
+
+    private fun buildDeviceListXml(ids: List<Long>, labels: Map<Long, String>): String = buildString {
+        append("<devices xmlns='").append(NS).append("'>")
+        for (id in ids) {
+            append("<device id='").append(id).append("'")
+            labels[id]?.takeIf { it.isNotBlank() }?.let { lbl ->
+                append(" label='").append(esc(lbl)).append("'")
+            }
+            append("/>")
+        }
+        append("</devices>")
+    }
+
+    private fun buildBundleXml(b: PqCrypto.PublicBundle): String = buildString {
+        append("<bundle xmlns='").append(NS).append("' id='").append(b.deviceId).append("'>")
+        append("<ik_ed>").append(b.ikEdB64).append("</ik_ed>")
+        append("<ik_x>").append(b.ikXB64).append("</ik_x>")
+        append("<ik_bind_sig>").append(b.ikBindSigB64).append("</ik_bind_sig>")
+        append("<fingerprint>").append(b.fingerprint).append("</fingerprint>")
+        append("<spk id='").append(b.spkId).append("'>").append(b.spkB64).append("</spk>")
+        append("<spks>").append(b.spksB64).append("</spks>")
+        append("<pqspk id='").append(b.pqspkId).append("'>").append(b.pqspkB64).append("</pqspk>")
+        append("<pqspks>").append(b.pqspksB64).append("</pqspks>")
+        append("<opks>")
+        for (o in b.opks) append("<opk id='").append(o.id).append("'>").append(o.pkB64).append("</opk>")
+        append("</opks>")
+        append("<pqopks>")
+        for (p in b.pqopks) {
+            append("<pqopk id='").append(p.id).append("'><ek>").append(p.ekB64).append("</ek><sig>")
+                .append(p.sigB64).append("</sig></pqopk>")
+        }
+        append("</pqopks>")
+        append("</bundle>")
+    }
+
+    private fun buildEncryptedXml(sid: Long, envs: List<PqCrypto.EncryptedEnvelopeOut>, payloadB64: String?): String = buildString {
+        append("<encrypted xmlns='").append(NS).append("'>")
+        append("<header sid='").append(sid).append("'>")
+        for ((jid, list) in envs.groupBy { it.jid }) {
+            append("<keys jid='").append(esc(jid)).append("'>")
+            for (e in list) {
+                append("<key rid='").append(e.deviceId).append("' kex='").append(esc(e.kex)).append("'>")
+                    .append(e.envelopeB64).append("</key>")
+            }
+            append("</keys>")
+        }
+        append("</header>")
+        if (!payloadB64.isNullOrBlank()) {
+            append("<payload>").append(payloadB64).append("</payload>")
+        }
+        append("</encrypted>")
+    }
+
+    private fun parseDom(xml: String): Element? = runCatching {
+        val f = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        }
+        f.newDocumentBuilder().parse(InputSource(StringReader(xml))).documentElement
+    }.getOrNull()
+
+    private fun findFirstTag(root: Element, name: String): Element? {
+        if (root.localName == name || root.tagName == name) return root
+        val list = root.getElementsByTagNameNS("*", name)
+        if (list.length > 0) return list.item(0) as? Element
+        val list2 = root.getElementsByTagName(name)
+        return if (list2.length > 0) list2.item(0) as? Element else null
+    }
+
+    private fun parseDeviceListXml(xml: String): Pair<List<Long>, Map<Long, String>>? {
+        val root = parseDom(xml) ?: return null
+        val devicesEl = findFirstTag(root, "devices") ?: return null
+        val ids = mutableListOf<Long>()
+        val labels = mutableMapOf<Long, String>()
+        val nl = devicesEl.childNodes
+        for (i in 0 until nl.length) {
+            val ch = nl.item(i) as? Element ?: continue
+            if ((ch.localName ?: ch.tagName) != "device") continue
+            val id = ch.getAttribute("id").toLongOrNull() ?: continue
+            ids.add(id)
+            ch.getAttribute("label").takeIf { it.isNotBlank() }?.let { labels[id] = it }
+        }
+        return ids.distinct() to labels
+    }
+
+    private fun parseBundleXml(xml: String): PqCrypto.PublicBundle? {
+        val root = parseDom(xml) ?: return null
+        val b = findFirstTag(root, "bundle") ?: return null
+        val devId = b.getAttribute("id").toLongOrNull() ?: return null
+        fun textOf(tag: String): String = findFirstTag(b, tag)?.textContent?.trim() ?: ""
+        val spkEl = findFirstTag(b, "spk") ?: return null
+        val pqspkEl = findFirstTag(b, "pqspk") ?: return null
+        val opks = mutableListOf<PqCrypto.PublicOpk>()
+        findFirstTag(b, "opks")?.let { el ->
+            val nl = el.childNodes
+            for (i in 0 until nl.length) {
+                val c = nl.item(i) as? Element ?: continue
+                val id = c.getAttribute("id").toLongOrNull() ?: continue
+                opks.add(PqCrypto.PublicOpk(id, c.textContent.trim()))
+            }
+        }
+        val pqopks = mutableListOf<PqCrypto.PublicPqopk>()
+        findFirstTag(b, "pqopks")?.let { el ->
+            val nl = el.childNodes
+            for (i in 0 until nl.length) {
+                val c = nl.item(i) as? Element ?: continue
+                val id = c.getAttribute("id").toLongOrNull() ?: continue
+                val ek = findFirstTag(c, "ek")?.textContent?.trim() ?: continue
+                val sig = findFirstTag(c, "sig")?.textContent?.trim() ?: continue
+                pqopks.add(PqCrypto.PublicPqopk(id, ek, sig))
+            }
+        }
+        return PqCrypto.PublicBundle(
+            deviceId = devId,
+            ikEdB64 = textOf("ik_ed"),
+            ikXB64 = textOf("ik_x"),
+            ikBindSigB64 = textOf("ik_bind_sig"),
+            fingerprint = textOf("fingerprint"),
+            spkId = spkEl.getAttribute("id").toLongOrNull() ?: return null,
+            spkB64 = spkEl.textContent.trim(),
+            spksB64 = textOf("spks"),
+            pqspkId = pqspkEl.getAttribute("id").toLongOrNull() ?: return null,
+            pqspkB64 = pqspkEl.textContent.trim(),
+            pqspksB64 = textOf("pqspks"),
+            opks = opks,
+            pqopks = pqopks,
+        )
+    }
+
+    private data class ParsedKey(val jid: String, val rid: Long, val kex: String, val envelopeB64: String)
+    private data class ParsedEncrypted(val sid: Long, val keys: List<ParsedKey>, val payloadB64: String?)
+
+    private fun parseEncryptedXml(rawXml: String): ParsedEncrypted? {
+        val root = parseDom(rawXml) ?: return null
+        val enc = findFirstTag(root, "encrypted") ?: return null
+        if (enc.namespaceURI != NS) return null
+        val hdr = findFirstTag(enc, "header") ?: return null
+        val sid = hdr.getAttribute("sid").toLongOrNull() ?: return null
+        val keys = mutableListOf<ParsedKey>()
+        val hChildren = hdr.childNodes
+        for (i in 0 until hChildren.length) {
+            val keysEl = hChildren.item(i) as? Element ?: continue
+            if ((keysEl.localName ?: keysEl.tagName) != "keys") continue
+            val jid = keysEl.getAttribute("jid")
+            val kChildren = keysEl.childNodes
+            for (j in 0 until kChildren.length) {
+                val keyEl = kChildren.item(j) as? Element ?: continue
+                if ((keyEl.localName ?: keyEl.tagName) != "key") continue
+                val rid = keyEl.getAttribute("rid").toLongOrNull() ?: continue
+                val kex = keyEl.getAttribute("kex").ifBlank { "dr" }
+                keys.add(ParsedKey(jid, rid, kex, keyEl.textContent.trim()))
+            }
+        }
+        val payloadB64 = findFirstTag(enc, "payload")?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+        return ParsedEncrypted(sid, keys, payloadB64)
+    }
+
+    private fun buildSceEnvelope(contentXml: String, toBare: String, fromBare: String): String {
+        val padLen = rng.nextInt(32) + 8
+        val pad = ByteArray(padLen).also { rng.nextBytes(it) }
+        val rpad = PqCrypto.b64Encode(pad)
+        val ts = DateTimeFormatter.ISO_INSTANT.format(Instant.now().atOffset(ZoneOffset.UTC))
+        return "<envelope xmlns='$SCE'>" +
+            "<content>$contentXml</content>" +
+            "<rpad>$rpad</rpad>" +
+            "<from jid='${esc(fromBare)}'/>" +
+            "<to jid='${esc(toBare)}'/>" +
+            "<time stamp='$ts'/>" +
+            "</envelope>"
+    }
+
+    private fun parseSceEnvelope(bytes: ByteArray, expectedFrom: String): Pair<String, List<org.jivesoftware.smack.packet.ExtensionElement>>? {
+        val root = parseDom(String(bytes, Charsets.UTF_8)) ?: return null
+        val fromJid = findFirstTag(root, "from")?.getAttribute("jid")
+        if (!fromJid.isNullOrBlank() && fromJid != expectedFrom) return null
+        val content = findFirstTag(root, "content") ?: return null
+        val body = findFirstTag(content, "body")?.textContent ?: ""
+        val exts = mutableListOf<org.jivesoftware.smack.packet.ExtensionElement>()
+        val nl = content.childNodes
+        for (i in 0 until nl.length) {
+            val c = nl.item(i) as? Element ?: continue
+            val ln = c.localName ?: c.tagName
+            if (ln == "body") continue
+            val ns = c.namespaceURI ?: ""
+            if (ns.isNotBlank()) {
+                exts.add(RawExtension(ln, ns, elementToString(c)))
+            }
+        }
+        return body to exts
+    }
+
+    private fun elementToString(el: Element): String {
+        val tf = javax.xml.transform.TransformerFactory.newInstance().newTransformer()
+        tf.setOutputProperty(javax.xml.transform.OutputKeys.OMIT_XML_DECLARATION, "yes")
+        val sw = java.io.StringWriter()
+        tf.transform(javax.xml.transform.dom.DOMSource(el), javax.xml.transform.stream.StreamResult(sw))
+        return sw.toString()
+    }
+}

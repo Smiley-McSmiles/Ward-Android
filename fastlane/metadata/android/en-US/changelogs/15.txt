@@ -1,0 +1,3 @@
+Ward 1.2.0:
+- Added Ward PQ (urn:ward:pq:0, PQXDH + SPQR with ML-KEM-1024) post-quantum end-to-end encryption, interoperable with Ward GTK, with automatic fallback to OMEMO when peers do not advertise PQ.
+- Added customizable encryption bubble colors under Settings → Appearance → Colours (Red for unencrypted, Green for OMEMO, Blue for PQ), with received bubbles tinted by encryption and newly sent bubbles fading into Adwaita gray.

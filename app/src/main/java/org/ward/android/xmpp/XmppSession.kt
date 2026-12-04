@@ -115,6 +115,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     @Volatile var omemoReady = false
         private set
     @Volatile var omemo2: Omemo2? = null
+    @Volatile var pq: PqService? = null
     private var omemo2ListWatch: Job? = null
     var admin: AdminService? = null
         private set
@@ -143,6 +144,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     sealed class EncryptedPayload {
         data class Omemo(val message: OmemoMessage.Sent) : EncryptedPayload()
         data class Omemo2(val xml: String) : EncryptedPayload()
+        data class Pq(val xml: String) : EncryptedPayload()
         data class Pgp(val base64: String) : EncryptedPayload()
     }
 
@@ -364,7 +366,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             "urn:xmpp:jingle:1", "urn:xmpp:jingle:apps:rtp:1",
             "urn:xmpp:jingle:apps:rtp:audio", "urn:xmpp:jingle:apps:rtp:video",
             "urn:xmpp:jingle:transports:ice-udp:1", "urn:xmpp:jingle:apps:dtls:0",
-            "urn:xmpp:jingle-message:0", "urn:ietf:rfc:3264"
+            "urn:xmpp:jingle-message:0", "urn:ietf:rfc:3264", "${PqService.DEVICES}+notify"
         )) disco.addFeature(feature)
         if (firstSession) {
             setupRoster(conn)
@@ -383,6 +385,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         scope.launch {
             if (firstSession || omemo == null) runCatching { setupOmemo(conn) }
             if (firstSession || omemo2 == null) runCatching { setupOmemo2(conn) }
+            if (firstSession || pq == null) runCatching { setupPq(conn) }
             if (firstSession || admin == null) runCatching { setupAdmin(conn) }
             if (firstSession) runCatching { setupOpenPgp(conn) }
             runCatching { syncMam(conn) }
@@ -671,9 +674,10 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                         return@addAsyncStanzaListener
                     }
                     val envelope2 = raw.contains("urn:xmpp:omemo:2")
+                    val envelopePq = raw.contains(Ns.PQ)
                     val pgp = stanza.ext("openpgp", Ns.OPENPGP) != null
-                    val enc = stanza.getExtensionElement("encrypted", Ns.OMEMO) != null || envelope2 || pgp
-                    if (!envelope2 && !pgp && stanza.getExtensionElement("encrypted", Ns.OMEMO) != null) {
+                    val enc = stanza.getExtensionElement("encrypted", Ns.OMEMO) != null || envelope2 || envelopePq || pgp
+                    if (!envelope2 && !envelopePq && !pgp && stanza.getExtensionElement("encrypted", Ns.OMEMO) != null) {
                         val ownId = omemo?.ownDevice?.deviceId
                         val hasKeyForUs = ownId != null && Regex("rid=['\"]$ownId['\"]").containsMatchIn(raw)
                         if (!hasKeyForUs) {
@@ -683,6 +687,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     }
                     if (pgp) {
                         scope.launch { processPgp(stanza) }
+                    } else if (envelopePq) {
+                        scope.launch { processPq(stanza, null, raw) }
                     } else if (envelope2) {
                         scope.launch { processOmemo2(stanza, null, raw) }
                     } else if (!enc) processMessage(stanza, directionOverride = null)
@@ -709,6 +715,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     val raw = carbonCopy.toXML(XmlEnvironment.EMPTY).toString()
                     when {
                         raw.contains("urn:xmpp:jingle-message:0") -> call.onJmiCarbon(dir == 1, carbonCopy, raw)
+                        raw.contains(Ns.PQ) -> scope.launch { processPq(carbonCopy, dir, raw) }
                         raw.contains("urn:xmpp:omemo:2") -> scope.launch { processOmemo2(carbonCopy, dir, raw) }
                         // legacy OMEMO copies arrive through OmemoMessageListener.onOmemoCarbonCopyReceived
                         carbonCopy.getExtensionElement("encrypted", Ns.OMEMO) != null -> Unit
@@ -1129,6 +1136,48 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
 
+    private fun setupPq(conn: XMPPConnection) {
+        try {
+            val mgr = PqService(core, account, conn)
+            pq = mgr
+            var ok = runCatching { mgr.publish() }.getOrDefault(false)
+            if (!ok) ok = runCatching { mgr.publish() }.getOrDefault(false)
+            mgr.watchOwnDeviceList()
+            core.addXmlLog(account.id, false, "Ward PQ ready: device ${mgr.deviceId}, published=$ok")
+        } catch (e: Exception) {
+            core.addXmlLog(account.id, false, "Ward PQ setup error: ${e.message}")
+        }
+    }
+
+    private suspend fun processPq(msg: Message, direction: Int?, raw: String) {
+        val mgr = pq
+        if (mgr == null) { saveUnreadablePq(msg, direction); return }
+        val content = mgr.decrypt(msg, raw)
+        if (content == null) {
+            val forUs = Regex("rid=['\"]${mgr.deviceId}['\"]").containsMatchIn(raw)
+            if (forUs) saveUnreadablePq(msg, direction)
+            return
+        }
+        if (content.empty) return
+        for (child in content.children) msg.addExtension(child)
+        processMessage(msg, directionOverride = direction, decryptedBody = content.body,
+            senderDevice = content.deviceId, trust = content.trust, encrypted = "pq")
+    }
+
+    private suspend fun saveUnreadablePq(msg: Message, direction: Int? = null) {
+        val from = msg.from?.asEntityBareJidIfPossible()?.toString() ?: return
+        val peer = if (direction == 1 || from == account.jid) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
+        if (peer == account.jid) return
+        val chat = core.ensureChat(account.id, peer, "chat")
+        val id = msg.stanzaId ?: JidUtil.randomId()
+        val e = MessageEntity(chatId = chat.id, stanzaId = id, originId = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id") ?: "",
+            sender = from, senderJid = from, senderName = (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
+            direction = 0, timestamp = System.currentTimeMillis(), kind = "system", encryption = "pq",
+            body = "Could not decrypt this Ward PQ message.")
+        val lid = core.dao.insertMessage(e)
+        if (lid >= 0) core.touchChat(chat, e.copy(id = lid), outgoing = false)
+    }
+
     private suspend fun processOmemo2(msg: Message, direction: Int?, raw: String) {
         val mgr = omemo2
         if (mgr == null) { saveUnreadableOmemo2(msg, direction); return }
@@ -1344,7 +1393,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private fun setupMuc(muc: MultiUserChat, chat: ChatEntity) {
         muc.addMessageListener { msg ->
             core.addXmlLog(account.id, true, msg.toXML(XmlEnvironment.EMPTY).toString())
-            val enc = msg.getExtensionElement("encrypted", Ns.OMEMO) != null || msg.getExtensionElement("encrypted", Ns.OMEMO2) != null
+            val enc = msg.getExtensionElement("encrypted", Ns.OMEMO) != null ||
+                msg.getExtensionElement("encrypted", Ns.OMEMO2) != null ||
+                msg.getExtensionElement("encrypted", Ns.PQ) != null
             if (!enc) processGroupMessage(muc, msg)
         }
         muc.addSubjectUpdatedListener { subject, from ->
@@ -1646,7 +1697,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private suspend fun sendChatNow(chat: ChatEntity, entity: MessageEntity) {
         try {
             val conn = connection ?: throw IllegalStateException("Not connected")
-            val encrypted = tryEncrypt(chat, entity)
+            val encrypted = try {
+                tryEncrypt(chat, entity)
+            } catch (_: PqOnlyThisDeviceException) {
+                core.dao.updateMessage(entity.copy(status = 1, encryption = "pq"))
+                return
+            }
             val message = buildBaseMessage(chat, entity, encrypted)
             if (chat.isGroup) {
                 val muc = rooms[chat.jid] ?: throw IllegalStateException("Not in the group")
@@ -1656,7 +1712,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             }
             core.dao.updateMessage(entity.copy(status = 1, encryption = when (encrypted) {
                 is EncryptedPayload.Omemo -> "omemo"; is EncryptedPayload.Omemo2 -> "omemo2"
-                is EncryptedPayload.Pgp -> "pgp"; null -> ""
+                is EncryptedPayload.Pq -> "pq"; is EncryptedPayload.Pgp -> "pgp"; null -> ""
             }))
         } catch (e: Exception) {
             val message = (e.message ?: "").lowercase()
@@ -1686,7 +1742,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         if (!chat.isGroup) builder.addExtension(RawExtension("request", Ns.RECEIPTS, "<request xmlns='${Ns.RECEIPTS}'/>"))
         builder.addMarkable()
         if (core.settings.bool("chats.send_typing")) builder.addChatState("active")
-        if (entity.replyTo.isNotBlank() && payload !is EncryptedPayload.Omemo2) {
+        if (entity.replyTo.isNotBlank() && payload !is EncryptedPayload.Omemo2 && payload !is EncryptedPayload.Pq) {
             builder.addReply(if (chat.isGroup) "" else chat.jid, entity.replyTo)
             if (body.length > entity.body.length) builder.addReplyFallback(body.length - entity.body.length)
         }
@@ -1698,6 +1754,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             is EncryptedPayload.Omemo2 -> {
                 builder.addExtension(RawExtension("encrypted", Ns.OMEMO2, payload.xml))
                 builder.addEmojiEncryption(Ns.OMEMO2, "OMEMO")
+            }
+            is EncryptedPayload.Pq -> {
+                builder.addExtension(RawExtension("encrypted", Ns.PQ, payload.xml))
+                builder.addEmojiEncryption(Ns.PQ, PqService.EME_NAME)
+                builder.setBody(PqService.FALLBACK_BODY)
             }
             is EncryptedPayload.Pgp -> {
                 builder.addExtension(RawExtension("openpgp", Ns.OPENPGP,
@@ -1765,7 +1826,25 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             return EncryptedPayload.Pgp(android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP))
         }
         val effective = core.effectiveEncryption(chat, account)
-        if (effective != "omemo") return null
+        if (effective == "pq") {
+            val pqSvc = pq
+            if (pqSvc != null && !chat.isGroup) {
+                val content = buildSceContent(chat, entity)
+                try {
+                    return EncryptedPayload.Pq(pqSvc.encryptContent(chat.jid, content))
+                } catch (e: PqOnlyThisDeviceException) {
+                    throw e
+                } catch (e: PqNoPeerDevicesException) {
+                    if (chat.encryption in listOf("pq", "pqxdh", "spqr")) {
+                        throw IllegalStateException("${chat.displayName} has no Ward PQ devices.")
+                    }
+                    // Chat uses Default policy: fall back to OMEMO if peer has OMEMO devices
+                }
+            } else if (chat.encryption in listOf("pq", "pqxdh", "spqr")) {
+                throw IllegalStateException("Ward PQ is not ready or not supported for this chat.")
+            }
+        }
+        if (effective != "omemo" && effective != "pq") return null
         // Default is OMEMO (legacy). OMEMO 2 is used only when this chat explicitly selects it:
         // never sneak it in under "Default", and never silently fall back to legacy when the
         // user asked for OMEMO 2.
@@ -1821,7 +1900,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 if (chat.isGroup) rooms[chat.jid]?.sendMessage(msg) else conn.sendStanza(msg)
                 core.dao.updateMessage(entity.copy(status = 1, encryption = when (sent) {
                     is EncryptedPayload.Omemo -> "omemo"; is EncryptedPayload.Omemo2 -> "omemo2"
-                    is EncryptedPayload.Pgp -> "pgp"; null -> ""
+                    is EncryptedPayload.Pq -> "pq"; is EncryptedPayload.Pgp -> "pgp"; null -> ""
                 }))
             } catch (e: Exception) {
                 core.dao.updateMessage(entity.copy(status = -1, error = friendlyError(e)))
@@ -1857,13 +1936,24 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    /** Sends an OMEMO 2 encrypted extension-only message (reactions, edits, retractions). */
+    /** Sends an OMEMO 2 or Ward PQ encrypted extension-only message (reactions, edits, retractions). */
     private fun sendEncrypted2Content(chat: ChatEntity, contentXml: String): Boolean {
         if (chat.isGroup) return false
+        val conn = connection ?: return false
+        if (core.effectiveEncryption(chat, account) == "pq") {
+            val pqSvc = pq ?: return false
+            val xml = runCatching { pqSvc.encryptContent(chat.jid, contentXml) }.getOrNull() ?: return false
+            val b = StanzaBuilder.buildMessage().ofType(Message.Type.chat).to(chat.jid)
+            b.addOriginId(JidUtil.randomId())
+            b.addExtension(RawExtension("encrypted", Ns.PQ, xml))
+            b.addEmojiEncryption(Ns.PQ, PqService.EME_NAME)
+            b.addHint("store")
+            conn.sendStanza(b.build())
+            return true
+        }
         // Extensions encrypted with OMEMO 2 belong only to chats that explicitly use OMEMO 2.
         if (chat.encryption != "omemo2") return false
         val o2 = omemo2 ?: return false
-        val conn = connection ?: return false
         val xml = runCatching { o2.encryptContent(chat.jid, contentXml) }.getOrNull() ?: return false
         val b = StanzaBuilder.buildMessage().ofType(Message.Type.chat).to(chat.jid)
         b.addOriginId(JidUtil.randomId())

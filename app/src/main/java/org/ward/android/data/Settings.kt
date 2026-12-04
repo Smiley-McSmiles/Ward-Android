@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 
-enum class SettingType { BOOL, CHOICE, INT, TEXT, LIST, TIME_RANGE }
+enum class SettingType { BOOL, CHOICE, INT, TEXT, LIST, TIME_RANGE, COLOR }
 data class SettingChoice(val value: Any, val label: String)
 data class SettingSpec(
     val key: String,
@@ -55,6 +55,8 @@ object SettingsSchema {
         SettingSpec(key, title, sub, page, group, SettingType.TEXT, def)
     private fun l(key: String, title: String, sub: String, page: String, group: String, def: List<String> = emptyList()) =
         SettingSpec(key, title, sub, page, group, SettingType.LIST, def)
+    private fun col(key: String, title: String, sub: String, page: String, group: String, def: String) =
+        SettingSpec(key, title, sub, page, group, SettingType.COLOR, def)
 
     val defaultReactions = listOf("👍", "❤️", "😂", "😮", "😢", "🎉")
     private val defaultHighlightWords = emptyList<String>()
@@ -71,6 +73,9 @@ object SettingsSchema {
         c("appearance.accent", "Accent colour", "Used for buttons, switches, links and selected items", "appearance", "Colours", "blue",
             "blue" to "Blue", "teal" to "Teal", "green" to "Green", "yellow" to "Yellow", "orange" to "Orange",
             "red" to "Red", "pink" to "Pink", "purple" to "Purple", "slate" to "Slate"),
+        col("appearance.bubble_color_plain", "Unencrypted bubble colour", "Background tint for unencrypted message bubbles", "appearance", "Colours", "#E01B24"),
+        col("appearance.bubble_color_omemo", "OMEMO bubble colour", "Background tint for OMEMO-encrypted message bubbles", "appearance", "Colours", "#3A944A"),
+        col("appearance.bubble_color_pq", "PQ bubble colour", "Background tint for PQ-encrypted message bubbles", "appearance", "Colours", "#3584E4"),
         i("appearance.text_scale", "Text size", "Scales every screen in Ward", "appearance", "Text", 100, 80, 200, 10, "%"),
         b("appearance.large_emoji", "Large emoji in emoji-only messages", "", "appearance", "Text", true),
         c("appearance.layout", "Message layout", "How conversation bubbles are drawn", "appearance", "Messages", "cozy",
@@ -141,6 +146,8 @@ object SettingsSchema {
         // ---------------------------------------------------------- Encryption
         c("encryption.default", "Default encryption", "Used for new chats; each chat can override it", "encryption", "Encryption", "always",
             "always" to "Always (recommended)", "available" to "When available", "off" to "Off"),
+        c("encryption.protocol", "Default encryption protocol", "Used for new 1:1 chats with Default encryption", "encryption", "Encryption", "pq",
+            "pq" to "Ward PQ (PQXDH+SPQR)", "omemo2" to "OMEMO 2", "omemo-legacy" to "OMEMO (legacy)"),
         c("encryption.trust", "Trust new devices", "What Ward does the first time a contact adds a device", "encryption", "Encryption", "btbv",
             "btbv" to "Blind trust before verification", "manual" to "Ask every time"),
         b("encryption.legacy_omemo", "Allow OMEMO (legacy 0.3)", "Required for Default (OMEMO) and most other XMPP apps", "encryption", "Encryption", true),

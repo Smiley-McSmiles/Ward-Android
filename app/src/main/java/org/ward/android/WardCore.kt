@@ -307,12 +307,17 @@ class WardCore private constructor(val context: Context) {
     }
 
     fun effectiveEncryption(chat: ChatEntity, acc: AccountEntity? = null): String {
+        if (chat.encryption in listOf("pq", "pqxdh", "spqr")) return "pq"
         if (chat.encryption == "omemo2") return "omemo"
         if (chat.encryption != "default") return chat.encryption
         val perAccount = acc?.let { accountEncryptionDefault(it) } ?: "default"
+        if (perAccount in listOf("pq", "pqxdh", "spqr")) return "pq"
         if (perAccount != "default") return perAccount
-        return when (settings.string("encryption.default", "always")) {
-            "off" -> "off"; "available" -> "omemo"; else -> "omemo"
+        val def = settings.string("encryption.default", "always")
+        if (def == "off") return "off"
+        return when (settings.string("encryption.protocol", "pq")) {
+            "pq" -> "pq"
+            else -> "omemo"
         }
     }
 

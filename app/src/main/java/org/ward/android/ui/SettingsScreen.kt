@@ -8,11 +8,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,6 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -547,6 +550,79 @@ private fun BatteryGroup() {
 }
 
 @Composable
+private fun ColorPickerDialog(spec: SettingSpec, current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val initial = runCatching { android.graphics.Color.parseColor(current) }
+        .getOrElse { android.graphics.Color.parseColor(spec.default.toString()) }
+    var r by remember { mutableIntStateOf(android.graphics.Color.red(initial)) }
+    var g by remember { mutableIntStateOf(android.graphics.Color.green(initial)) }
+    var b by remember { mutableIntStateOf(android.graphics.Color.blue(initial)) }
+    var hexText by remember { mutableStateOf(String.format("#%02X%02X%02X", r, g, b)) }
+    val presets = listOf("#E01B24", "#3A944A", "#3584E4", "#2190A4", "#C88800", "#ED5B00", "#D56199", "#9141AC", "#6F8396")
+    fun syncFromRgb(nr: Int, ng: Int, nb: Int) {
+        r = nr; g = ng; b = nb
+        hexText = String.format("#%02X%02X%02X", nr, ng, nb)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(spec.title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape)
+                            .background(Color(r / 255f, g / 255f, b / 255f))
+                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                    )
+                    OutlinedTextField(
+                        value = hexText,
+                        onValueChange = { txt ->
+                            hexText = txt
+                            if (Regex("^#[0-9A-Fa-f]{6}$").matches(txt.trim())) {
+                                val c = android.graphics.Color.parseColor(txt.trim())
+                                r = android.graphics.Color.red(c)
+                                g = android.graphics.Color.green(c)
+                                b = android.graphics.Color.blue(c)
+                            }
+                        },
+                        singleLine = true,
+                        label = { Text("Hex colour") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (p in presets) {
+                        val pc = parseColor(p)
+                        Box(
+                            Modifier.size(26.dp).clip(CircleShape).background(pc)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                                .clickable {
+                                    val c = android.graphics.Color.parseColor(p)
+                                    syncFromRgb(android.graphics.Color.red(c), android.graphics.Color.green(c), android.graphics.Color.blue(c))
+                                }
+                        )
+                    }
+                }
+                Text("Red: $r", style = MaterialTheme.typography.labelMedium)
+                Slider(value = r.toFloat(), onValueChange = { syncFromRgb(it.toInt(), g, b) }, valueRange = 0f..255f)
+                Text("Green: $g", style = MaterialTheme.typography.labelMedium)
+                Slider(value = g.toFloat(), onValueChange = { syncFromRgb(r, it.toInt(), b) }, valueRange = 0f..255f)
+                Text("Blue: $b", style = MaterialTheme.typography.labelMedium)
+                Slider(value = b.toFloat(), onValueChange = { syncFromRgb(r, g, it.toInt()) }, valueRange = 0f..255f)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(String.format("#%02X%02X%02X", r, g, b)) }) { Text("Save") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { onSave(spec.default.toString()) }) { Text("Reset") }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
+}
+
+@Composable
 fun SettingRow(vm: AppViewModel, spec: SettingSpec, value: String) {
     when (spec.type) {
         SettingType.BOOL -> PanelListItem(
@@ -607,6 +683,24 @@ fun SettingRow(vm: AppViewModel, spec: SettingSpec, value: String) {
                     if (spec.subtitle.isNotBlank()) Text(spec.subtitle, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        }
+        SettingType.COLOR -> {
+            var dialog by remember { mutableStateOf(false) }
+            val hex = value.ifBlank { spec.default.toString() }
+            val swatch = parseColor(hex)
+            PanelListItem(
+                headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
+                supportingContent = { Text(if (spec.subtitle.isBlank()) hex else "${spec.subtitle} · $hex") },
+                trailingContent = {
+                    Box(
+                        Modifier.size(28.dp).clip(CircleShape).background(swatch)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                    )
+                },
+                modifier = Modifier.clickable { dialog = true })
+            if (dialog) ColorPickerDialog(spec, hex, onDismiss = { dialog = false }) { chosen ->
+                vm.settings.set(spec.key, chosen); dialog = false
             }
         }
         SettingType.TEXT, SettingType.LIST, SettingType.TIME_RANGE -> {
