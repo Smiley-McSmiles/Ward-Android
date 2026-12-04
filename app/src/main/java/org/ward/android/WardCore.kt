@@ -306,6 +306,10 @@ class WardCore private constructor(val context: Context) {
         return opts["encryption"] ?: "default"
     }
 
+    fun refreshPeerCapabilities(chat: ChatEntity) {
+        if (!chat.isGroup) sessions[chat.accountId]?.probePeerCapabilities(chat.jid)
+    }
+
     fun effectiveEncryption(chat: ChatEntity, acc: AccountEntity? = null): String {
         if (chat.encryption in listOf("pq", "pqxdh", "spqr")) return "pq"
         if (chat.encryption == "omemo2") return "omemo"
@@ -315,18 +319,25 @@ class WardCore private constructor(val context: Context) {
         if (perAccount != "default") return perAccount
         val def = settings.string("encryption.default", "always")
         if (def == "off") return "off"
-        return when (settings.string("encryption.protocol", "pq")) {
-            "pq" -> "pq"
-            else -> "omemo"
+        val pref = settings.string("encryption.protocol", "pq")
+        if (pref == "pq" && !chat.isGroup) {
+            val sess = sessions[chat.accountId]
+            val pqSvc = sess?.pq
+            if (pqSvc != null && (pqSvc.hasPeerDevices(chat.jid) || sess.isWardPeer(chat.jid))) {
+                return "pq"
+            }
         }
+        return "omemo"
     }
 
     suspend fun sendText(chat: ChatEntity, text: String, replyTo: MessageEntity? = null): MessageEntity {
         val acc = dao.account(chat.accountId) ?: error("No account")
         val id = JidUtil.randomId()
+        val initialEnc = effectiveEncryption(chat, acc).let { if (it == "off") "" else it }
         val msg = MessageEntity(chatId = chat.id, stanzaId = id, originId = id, msgId = id,
             sender = acc.jid, senderJid = acc.jid, senderName = acc.displayName, direction = 1,
             timestamp = System.currentTimeMillis(), body = text, kind = if (text.startsWith("/me ")) "me" else "text",
+            encryption = initialEnc,
             replyTo = replyTo?.stanzaId ?: "",
             replyPreview = replyTo?.let { if (it.kind == "me") it.body.removePrefix("/me ").trimStart() else it.body } ?: "",
             replyAuthor = replyTo?.senderName ?: "",

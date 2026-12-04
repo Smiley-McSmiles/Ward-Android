@@ -354,6 +354,12 @@ class PqService(
                         )
                     )
                 }
+                val idSet = ids.toSet()
+                for ((oldId, cur) in existing) {
+                    if (oldId !in idSet && !(jid == account.jid && oldId == deviceId)) {
+                        core.dao.insertDevice(cur.copy(active = false))
+                    }
+                }
             }
         }
     }

@@ -125,6 +125,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private val avatarFetches = mutableSetOf<String>()
     private val vcardAvatarFetches = mutableSetOf<String>()
     private val vcardAvatarMisses = mutableSetOf<String>()
+    private val wardPeers = ConcurrentHashMap<String, Boolean>()
+    private val probedDiscoJids = java.util.Collections.synchronizedSet(HashSet<String>())
     private val rooms = ConcurrentHashMap<String, MultiUserChat>()
     private val _occupants = MutableStateFlow<Map<String, List<OccupantInfo>>>(emptyMap())
     val occupants: StateFlow<Map<String, List<OccupantInfo>>> = _occupants
@@ -362,11 +364,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             conn.sendStanza(presence)
         } catch (_: Exception) {}
         val disco = ServiceDiscoveryManager.getInstanceFor(conn)
+        disco.addIdentity(DiscoverInfo.Identity("client", "Ward", "phone"))
         for (feature in listOf(
             "urn:xmpp:jingle:1", "urn:xmpp:jingle:apps:rtp:1",
             "urn:xmpp:jingle:apps:rtp:audio", "urn:xmpp:jingle:apps:rtp:video",
             "urn:xmpp:jingle:transports:ice-udp:1", "urn:xmpp:jingle:apps:dtls:0",
-            "urn:xmpp:jingle-message:0", "urn:ietf:rfc:3264", "${PqService.DEVICES}+notify"
+            "urn:xmpp:jingle-message:0", "urn:ietf:rfc:3264", PqService.NS, "${PqService.DEVICES}+notify"
         )) disco.addFeature(feature)
         if (firstSession) {
             setupRoster(conn)
@@ -458,6 +461,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     status = pres?.status ?: old?.status ?: "",
                     nickname = old?.nickname ?: "", avatar = old?.avatar ?: ""))
                 connection?.let { watchAvatar(it, jid) }
+                if (pres != null && pres.isAvailable) probePeerCapabilities(jid)
             }
             // remove contacts no longer in the roster, keeping chat-only contacts
             for (c in core.dao.contactsNow(account.id)) {
@@ -472,6 +476,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 core.dao.insertContact(c.copy(presence = "offline", status = "", lastSeen = System.currentTimeMillis()))
             } else {
                 core.dao.insertContact(c.copy(presence = showOf(p), status = p.status ?: ""))
+                probePeerCapabilities(c.jid, specificFullJid = p.from?.toString())
             }
         }
     }
@@ -1136,6 +1141,50 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
 
+    fun isWardPeer(bareJid: String): Boolean = wardPeers[bareJid] == true
+
+    fun probePeerCapabilities(bareJid: String, forceRefresh: Boolean = false, specificFullJid: String? = null) {
+        val conn = connection ?: return
+        scope.launch(Dispatchers.IO) {
+            val disco = runCatching { ServiceDiscoveryManager.getInstanceFor(conn) }.getOrNull()
+            val fullJids = buildList {
+                if (!specificFullJid.isNullOrBlank() && specificFullJid.contains('/')) add(specificFullJid)
+                runCatching {
+                    val bare = JidCreate.bareFrom(bareJid)
+                    roster?.getPresences(bare)?.forEach { p ->
+                        val f = p.from?.toString()
+                        if (p.isAvailable && !f.isNullOrBlank() && f.contains('/')) add(f)
+                    }
+                }
+            }.distinct()
+            var detectedWard = wardPeers[bareJid] == true
+            if (disco != null) {
+                for (full in fullJids) {
+                    if (!forceRefresh && !probedDiscoJids.add(full)) continue
+                    val info = runCatching { disco.discoverInfo(JidCreate.from(full)) }.getOrNull() ?: continue
+                    val isWard = info.identities.any {
+                        it.category == "client" && it.name.equals("Ward", ignoreCase = true)
+                    } || info.containsFeature(PqService.NS) ||
+                        info.containsFeature("${PqService.DEVICES}+notify") ||
+                        info.containsFeature(PqService.DEVICES)
+                    if (isWard) {
+                        wardPeers[bareJid] = true
+                        detectedWard = true
+                    }
+                }
+            }
+            val pqSvc = pq
+            if (pqSvc != null) {
+                pqSvc.watchDeviceList(bareJid)
+                val devs = pqSvc.fetchDevices(bareJid, refresh = forceRefresh || detectedWard)
+                if (devs.isNotEmpty() && bareJid != account.jid) {
+                    wardPeers[bareJid] = true
+                }
+            }
+            refreshLegacyDeviceList(bareJid, force = forceRefresh)
+        }
+    }
+
     private fun setupPq(conn: XMPPConnection) {
         try {
             val mgr = PqService(core, account, conn)
@@ -1144,6 +1193,19 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             if (!ok) ok = runCatching { mgr.publish() }.getOrDefault(false)
             mgr.watchOwnDeviceList()
             core.addXmlLog(account.id, false, "Ward PQ ready: device ${mgr.deviceId}, published=$ok")
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    for (chat in core.dao.chatsNow()) {
+                        if (chat.accountId == account.id && !chat.isGroup) {
+                            mgr.watchDeviceList(chat.jid)
+                            val devs = mgr.fetchDevices(chat.jid, refresh = false)
+                            if (devs.isNotEmpty() && chat.jid != account.jid) {
+                                wardPeers[chat.jid] = true
+                            }
+                        }
+                    }
+                }
+            }
         } catch (e: Exception) {
             core.addXmlLog(account.id, false, "Ward PQ setup error: ${e.message}")
         }
@@ -1157,6 +1219,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val forUs = Regex("rid=['\"]${mgr.deviceId}['\"]").containsMatchIn(raw)
             if (forUs) saveUnreadablePq(msg, direction)
             return
+        }
+        val fromBare = msg.from?.asBareJid()?.toString()
+        if (!fromBare.isNullOrBlank() && fromBare != account.jid) {
+            wardPeers[fromBare] = true
+            mgr.watchDeviceList(fromBare)
         }
         if (content.empty) return
         for (child in content.children) msg.addExtension(child)

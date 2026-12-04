@@ -435,6 +435,7 @@ fun ChatScreen(vm: AppViewModel) {
     LaunchedEffect(c.id) {
         swipeOffset = 0f
         vm.selectChat(c.id)
+        vm.core.refreshPeerCapabilities(c)
         if (c.isGroup && !c.joined) vm.core.session(c.accountId)?.joinRoom(c)
         if (vm.settings.bool("pgp.enabled")) {
             vm.core.session(c.accountId)?.ensurePgp()
@@ -554,7 +555,7 @@ fun ChatScreen(vm: AppViewModel) {
                             Icon(Icons.Filled.Videocam, "Video call")
                         }
                     }
-                    Icon(Icons.Filled.Lock, encryptionLabel(c), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Filled.Lock, encryptionLabel(c, vm.core.effectiveEncryption(c)), tint = MaterialTheme.colorScheme.primary)
                     if (c.isGroup) IconButton(onClick = { members = true }) { Icon(Icons.Filled.People, "Members") }
                     IconButton(onClick = { searchMode = !searchMode }) { Icon(Icons.Filled.Search, "Search") }
                     Box {
@@ -866,12 +867,12 @@ fun presenceText(c: ContactEntity): String = when (c.presence) {
     else -> if (c.lastSeen > 0) "Last seen ${TimeUtil.relative(c.lastSeen)}" else "Offline"
 }
 
-fun encryptionLabel(c: ChatEntity): String = when (c.encryption) {
-    "off" -> "Not encrypted"
-    "pgp" -> "Encrypted with OpenPGP"
-    "omemo2" -> "Encrypted with OMEMO 2"
-    "pq", "pqxdh", "spqr" -> "Encrypted with Ward PQ"
-    else -> "Encrypted with Ward PQ / OMEMO"
+fun encryptionLabel(c: ChatEntity, effective: String = c.encryption): String = when {
+    c.encryption == "off" || effective == "off" -> "Not encrypted"
+    c.encryption == "pgp" || effective == "pgp" -> "Encrypted with OpenPGP"
+    c.encryption == "omemo2" -> "Encrypted with OMEMO 2"
+    effective in listOf("pq", "pqxdh", "spqr") -> "Encrypted with Ward PQ"
+    else -> "Encrypted with OMEMO"
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -911,14 +912,12 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
     )
     val receivedColor = androidx.compose.ui.graphics.lerp(wardPanelColor(), parseColor(tintHex), 0.16f)
     val freshSend = remember(m.id) { outgoing && System.currentTimeMillis() - m.timestamp < 3000 }
-    var fadeStarted by remember(m.id) { mutableStateOf(false) }
-    LaunchedEffect(m.id) { if (freshSend) fadeStarted = true }
+    val flashProgress = remember(m.id) { androidx.compose.animation.core.Animatable(if (freshSend) 1f else 0f) }
+    LaunchedEffect(m.id) {
+        if (freshSend) flashProgress.animateTo(0f, tween(durationMillis = 2500))
+    }
     val encFlashColor = androidx.compose.ui.graphics.lerp(settledOutgoing, parseColor(tintHex), 0.55f)
-    val color by animateColorAsState(
-        targetValue = if (!outgoing) receivedColor else if (freshSend && !fadeStarted) encFlashColor else settledOutgoing,
-        animationSpec = tween(durationMillis = 2500),
-        label = "bubbleColorFade"
-    )
+    val color = if (!outgoing) receivedColor else androidx.compose.ui.graphics.lerp(settledOutgoing, encFlashColor, flashProgress.value)
     Row(modifier.fillMaxWidth()
             .graphicsLayer { alpha = enter.value; translationY = (1f - enter.value) * 45f }
             .padding(horizontal = 10.dp, vertical = if (grouping || compact) 1.dp else 5.dp),
@@ -1808,6 +1807,7 @@ private suspend fun sendTenorGif(vm: AppViewModel, context: Context, url: String
 private fun MessageDetailsDialog(chat: ChatEntity, msg: MessageEntity, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val enc = when (msg.encryption) {
+        "pq", "pqxdh", "spqr" -> "Ward PQ"
         "omemo2" -> "OMEMO 2"
         "omemo" -> "Legacy OMEMO"
         "pgp" -> "OpenPGP"
