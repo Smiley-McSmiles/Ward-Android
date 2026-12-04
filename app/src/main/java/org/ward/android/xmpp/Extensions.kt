@@ -274,7 +274,14 @@ fun guessMime(name: String): String {
  * what a history re-sync used to drag in for every contact.
  */
 private val CLIENT_FALLBACK_NOTICES = setOf(
-    "This message is encrypted with OMEMO. Your app does not support it, or this device was not added."
+    "This message is encrypted with OMEMO. Your app does not support it, or this device was not added.",
+    "This message is encrypted with Ward PQ (PQXDH+SPQR). Your app does not support it, or this device was not added.",
+    "You received a message encrypted with OMEMO but your client doesn't support OMEMO.",
+    "You received a message encrypted with OMEMO but your client doesn’t support OMEMO.",
+    "This message is OMEMO encrypted.",
+    "I sent you an OMEMO encrypted message but your client doesn't seem to support that. Find more information on https://conversations.im/omemo",
+    "I sent you an OMEMO encrypted message but your client doesn’t seem to support that. Find more information on https://conversations.im/omemo",
+    "This message is encrypted with OpenPGP (XEP-0374)."
 )
 
 fun isClientFallbackNotice(body: String): Boolean = body.trim() in CLIENT_FALLBACK_NOTICES

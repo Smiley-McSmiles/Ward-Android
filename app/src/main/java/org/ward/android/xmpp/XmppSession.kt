@@ -1514,6 +1514,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         val roomJid = muc.room.toString()
         val nick = msg.from?.resourceOrNull?.toString()
         val body = decryptedBody ?: msg.body ?: ""
+        if (decryptedBody == null && isClientFallbackNotice(body)) return
         val stanzaId = msg.stanzaId ?: JidUtil.randomId()
         val timestamp = (msg.getExtension("delay", Ns.DELAY) as? DelayInformation)?.stamp?.time ?: System.currentTimeMillis()
         val reply = msg.ext("reply", Ns.REPLY)
@@ -2224,10 +2225,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 val d = decrypted[i].omemoMessage
                 processMessage(msg, directionOverride = null, decryptedBody = d.body,
                     senderDevice = d.senderDevice.deviceId.toLong(), encrypted = "omemo", timestampOverride = delay)
-            } else if (raw.contains(Ns.OMEMO) || msg.ext("encrypted", Ns.OMEMO) != null) {
-                // A legacy OMEMO stanza we could not open for this device. Its body is only the
-                // sender's plaintext fallback ("This message is encrypted with OMEMO..."), so
-                // treating it as a message would fill the chat with that line.
+            } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
+                isClientFallbackNotice(msg.body ?: "")) {
+                // An encrypted stanza we could not open for this device (or its plaintext fallback notice).
                 return@forEachIndexed
             } else {
                 processMessage(msg, directionOverride = null, timestampOverride = delay)
@@ -2350,7 +2350,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             } else if (decrypted != null && i < decrypted.size && decrypted[i].isOmemoMessage) {
                 val d = decrypted[i].omemoMessage
                 processGroupMessage(muc, msg, d.body, d.senderDevice.deviceId.toLong(), "omemo", selfNick)
-            } else if (raw.contains(Ns.OMEMO) || msg.ext("encrypted", Ns.OMEMO) != null) {
+            } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
+                isClientFallbackNotice(msg.body ?: "")) {
                 return@forEachIndexed
             } else {
                 processGroupMessage(muc, msg, selfNick = selfNick)
