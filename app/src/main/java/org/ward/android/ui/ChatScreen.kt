@@ -184,6 +184,10 @@ fun ChatScreen(vm: AppViewModel) {
     var cameraChoice by remember { mutableStateOf(false) }
     var contactPicker by remember { mutableStateOf(false) }
     var scheduleDialog by remember { mutableStateOf(false) }
+    var renameDialog by remember { mutableStateOf(false) }
+    var editingScheduled by remember { mutableStateOf<ScheduledMessage?>(null) }
+    val schedVersion by ScheduledSendStore.version.collectAsState()
+    val scheduled = remember(c.id, schedVersion) { ScheduledSendStore.forChat(context, c.id) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
@@ -562,6 +566,7 @@ fun ChatScreen(vm: AppViewModel) {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Details") }, leadingIcon = { Icon(Icons.Filled.Info, null) }, onClick = { menu = false; details = true })
+                            DropdownMenuItem(text = { Text("Rename") }, leadingIcon = { Icon(Icons.Filled.Edit, null) }, onClick = { menu = false; renameDialog = true })
                             DropdownMenuItem(text = { Text(if (c.pinned) "Unpin" else "Pin") }, leadingIcon = { Icon(Icons.Filled.PushPin, null) },
                                 onClick = { menu = false; vm.setPinned(c, !c.pinned) })
                             DropdownMenuItem(text = { Text(if (c.archived) "Unarchive" else "Archive") }, leadingIcon = { Icon(Icons.Filled.Archive, null) },
@@ -608,6 +613,16 @@ fun ChatScreen(vm: AppViewModel) {
                         else -> vm.send(text, replyTo)
                     }
                     replyTo = null; text = ""
+                },
+                onSendSilent = {
+                    if (currentVoice().open) cancelVoice()
+                    if (text.isNotBlank()) {
+                        vm.send(text, replyTo, silent = true)
+                        replyTo = null; text = ""
+                    }
+                },
+                onScheduleSend = {
+                    if (text.isNotBlank()) scheduleDialog = true
                 },
                 pending = pending,
                 onRemovePending = { pending = pending - it },
@@ -721,7 +736,7 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     }
             ) {
-                if (filtered.isEmpty()) {
+                if (filtered.isEmpty() && scheduled.isEmpty()) {
                     EmptyState(Icons.Outlined.ChatBubbleOutline, "No messages yet", "Say hello!")
                 } else {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
@@ -735,6 +750,9 @@ fun ChatScreen(vm: AppViewModel) {
                             MessageItemRow(vm, c, m, prev, contact, modifier = Modifier,
                                 onLongPress = { selectedMessage = m },
                                 onReply = { replyTo = m; editing = null }, onReact = { vm.react(m, it) })
+                        }
+                        items(scheduled, key = { "sched-${it.id}" }) { sm ->
+                            ScheduledMessageBubble(sm, onClick = { editingScheduled = sm })
                         }
                         item(key = "composer-space") {
                             Spacer(Modifier.height(composerHeight + 22.dp))
@@ -819,6 +837,53 @@ fun ChatScreen(vm: AppViewModel) {
             onPick = { contact ->
                 contactPicker = false
                 vm.send("Contact: ${contact.name}\nXMPP: xmpp:${contact.jid}", null)
+            }
+        )
+    }
+    if (editingScheduled != null) {
+        val sm = editingScheduled!!
+        EditScheduledMessageDialog(
+            message = sm,
+            onDismiss = { editingScheduled = null },
+            onSave = { newText, newAt, newSilent ->
+                ScheduledSendStore.update(context, sm.copy(text = newText, at = newAt, silent = newSilent))
+                editingScheduled = null
+                android.widget.Toast.makeText(context, "Scheduled message updated", android.widget.Toast.LENGTH_SHORT).show()
+            },
+            onSendNow = { newText, newSilent ->
+                ScheduledSendStore.cancel(context, sm.id)
+                editingScheduled = null
+                if (newText.isNotBlank()) vm.send(newText, null, silent = newSilent)
+            },
+            onDelete = {
+                ScheduledSendStore.cancel(context, sm.id)
+                editingScheduled = null
+                android.widget.Toast.makeText(context, "Scheduled message deleted", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+    if (renameDialog) {
+        var newName by remember(c.id) { mutableStateOf(c.name.ifBlank { c.displayName }) }
+        AlertDialog(
+            onDismissRequest = { renameDialog = false },
+            title = { Text("Rename chat") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.renameChat(c, newName)
+                    renameDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -1031,7 +1096,8 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                             }
                         } else if (m.body.isNotBlank() && m.body !in attachmentNames) {
                             MarkdownText(m.body, largeEmoji = vm.settings.bool("appearance.large_emoji"),
-                                onLongPress = onLongPress)
+                                onLongPress = onLongPress,
+                                onToggleTask = if (m.retracted == 0) { idx -> vm.toggleTask(m, idx) } else null)
                         }
                         if (m.status == -1 && m.error.isNotBlank()) {
                             Text(m.error, color = MaterialTheme.colorScheme.error, fontSize = 11.sp,
@@ -1040,6 +1106,11 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                     }
                     Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (m.edited) Text("edited", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (m.rawJson.contains("\"silent\":true")) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.Filled.NotificationsOff, "Sent silently",
+                                Modifier.size(11.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         if (m.encryption.isNotBlank()) {
                             Spacer(Modifier.width(4.dp))
                             Icon(if (m.trust == "verified") Icons.Filled.VerifiedUser else Icons.Filled.Lock, "Encrypted",
@@ -1094,9 +1165,12 @@ data class VoiceUiState(
     val error: String = ""
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: MessageEntity?, editing: MessageEntity?,
              onCancelReply: () -> Unit, onSend: () -> Unit, onAttach: () -> Unit,
+             onSendSilent: () -> Unit = {},
+             onScheduleSend: () -> Unit = {},
              onEmoji: () -> Unit = {},
              encryptionColor: Color = MaterialTheme.colorScheme.primary,
              sendWithEnter: Boolean = true,
@@ -1199,19 +1273,44 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
                     targetValue = if (hasContent) Color.White
                     else MaterialTheme.colorScheme.onSurface,
                     animationSpec = tween(180), label = "composerActionContent")
-                FilledIconButton(onClick = { if (hasContent) onSend() else onVoiceClick() },
-                    modifier = Modifier.size(52.dp), shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = actionContainer, contentColor = actionContent)) {
-                    AnimatedContent(targetState = hasContent,
-                        transitionSpec = {
-                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.72f,
-                                animationSpec = tween(180))) togetherWith
-                                (fadeOut(tween(90)) + scaleOut(targetScale = 0.72f,
-                                    animationSpec = tween(130)))
-                        }, label = "composerAction") { sending ->
-                        if (sending) Icon(Icons.Filled.Send, "Send")
-                        else Icon(Icons.Filled.GraphicEq, "Record a voice message")
+                var sendOptionsMenu by remember { mutableStateOf(false) }
+                Box {
+                    Surface(
+                        color = actionContainer,
+                        contentColor = actionContent,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                onClick = { if (hasContent) onSend() else onVoiceClick() },
+                                onLongClick = { if (hasContent) sendOptionsMenu = true }
+                            )
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            AnimatedContent(targetState = hasContent,
+                                transitionSpec = {
+                                    (fadeIn(tween(130)) + scaleIn(initialScale = 0.72f,
+                                        animationSpec = tween(180))) togetherWith
+                                        (fadeOut(tween(90)) + scaleOut(targetScale = 0.72f,
+                                            animationSpec = tween(130)))
+                                }, label = "composerAction") { sending ->
+                                if (sending) Icon(Icons.Filled.Send, "Send")
+                                else Icon(Icons.Filled.GraphicEq, "Record a voice message")
+                            }
+                        }
+                    }
+                    DropdownMenu(expanded = sendOptionsMenu, onDismissRequest = { sendOptionsMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Send silently") },
+                            leadingIcon = { Icon(Icons.Filled.NotificationsOff, null) },
+                            onClick = { sendOptionsMenu = false; onSendSilent() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Schedule send") },
+                            leadingIcon = { Icon(Icons.Outlined.Schedule, null) },
+                            onClick = { sendOptionsMenu = false; onScheduleSend() }
+                        )
                     }
                 }
             }
@@ -1545,6 +1644,122 @@ private fun ContactShareDialog(contacts: List<ContactEntity>, onDismiss: () -> U
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+}
+
+@Composable
+private fun ScheduledMessageBubble(message: ScheduledMessage, onClick: () -> Unit) {
+    val fmt = remember { java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault()) }
+    val whenLabel = remember(message.at) { fmt.format(java.util.Date(message.at)) }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.End
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            modifier = Modifier.widthIn(max = 310.dp)
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Schedule, null, Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Scheduled · $whenLabel", fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+                    if (message.silent) {
+                        Spacer(Modifier.width(5.dp))
+                        Icon(Icons.Filled.NotificationsOff, "Silent", Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(message.text, style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface)
+                Spacer(Modifier.height(2.dp))
+                Text("Tap to edit, reschedule, or delete", fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EditScheduledMessageDialog(
+    message: ScheduledMessage,
+    onDismiss: () -> Unit,
+    onSave: (String, Long, Boolean) -> Unit,
+    onSendNow: (String, Boolean) -> Unit,
+    onDelete: () -> Unit,
+) {
+    val fmt = remember { java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault()) }
+    var draft by remember(message.id) { mutableStateOf(message.text) }
+    var sendAt by remember(message.id) { mutableLongStateOf(message.at) }
+    var silent by remember(message.id) { mutableStateOf(message.silent) }
+    var pickingTime by remember { mutableStateOf(false) }
+
+    if (pickingTime) {
+        ScheduleSendSheet(
+            onDismiss = { pickingTime = false },
+            onSchedule = { at, _ ->
+                sendAt = at
+                pickingTime = false
+            }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Scheduled message") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    label = { Text("Message") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 5
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Send at ${fmt.format(java.util.Date(sendAt))}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { pickingTime = true }) { Text("Change time") }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Send silently", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = silent, onCheckedChange = { silent = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { onSendNow(draft.trim(), silent) }, enabled = draft.isNotBlank()) {
+                        Text("Send now")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(draft.trim(), sendAt, silent) },
+                enabled = draft.isNotBlank()
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

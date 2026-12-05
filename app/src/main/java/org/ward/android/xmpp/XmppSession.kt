@@ -1038,7 +1038,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     // ============================================================ incoming messages
     private fun processMessage(msg: Message, directionOverride: Int?, decryptedBody: String? = null,
                                senderDevice: Long = 0, trust: String = "", encrypted: String = "",
-                               timestampOverride: Long? = null) {
+                               timestampOverride: Long? = null, silentOverride: Boolean = false) {
         if (!online) {
             core.addXmlLog(account.id, false, "Dropped message from ${msg.from}: session is offline")
             return
@@ -1116,6 +1116,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             if (!chatNow.open) core.dao.updateChat(chatNow.copy(open = true))
             val name = contactName(chatNow, from)
             val cleanBody = bodyWithoutAttachmentUrls(body, attachments)
+            val isSilent = silentOverride || msg.getExtensionElement("silent", Ns.SILENT) != null
             val msgEntity = MessageEntity(chatId = chatNow.id, stanzaId = stanzaId,
                 originId = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id") ?: "",
                 msgId = msg.stanzaId ?: "", sender = jid, senderJid = from.toString(), senderName = name,
@@ -1128,11 +1129,15 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 status = if (outgoing) 1 else 0,
                 mentionsMe = mentionsMe(chatNow, body),
                 attachmentsJson = gson.toJson(attachments.map { mapOf("url" to it.url, "name" to it.name,
-                    "mime" to it.mime, "size" to it.size, "width" to it.width, "height" to it.height) }))
+                    "mime" to it.mime, "size" to it.size, "width" to it.width, "height" to it.height) }),
+                rawJson = if (isSilent) "{\"silent\":true}" else "")
             val id = core.dao.insertMessage(msgEntity)
             if (id < 0) return@launch
             val stored = msgEntity.copy(id = id)
             core.touchChat(chatNow, stored, outgoing = outgoing)
+            if (!chatNow.isGroup) {
+                scope.launch { runCatching { core.maybeRespondToRemoteLocate(chatNow, account, stored) } }
+            }
             val active = core.isChatActive(chatNow.id)
             if (!outgoing && active) {
                 if (core.settings.bool("chats.send_receipts")) sendReceipt(chatNow, stanzaId)
@@ -1231,9 +1236,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             mgr.watchDeviceList(fromBare)
         }
         if (content.empty) return
+        val childSilent = content.children.any { it.elementName == "silent" && it.namespace == Ns.SILENT }
         for (child in content.children) msg.addExtension(child)
         processMessage(msg, directionOverride = direction, decryptedBody = content.body,
-            senderDevice = content.deviceId, trust = content.trust, encrypted = "pq")
+            senderDevice = content.deviceId, trust = content.trust, encrypted = "pq",
+            silentOverride = childSilent)
     }
 
     private suspend fun saveUnreadablePq(msg: Message, direction: Int? = null) {
@@ -1264,9 +1271,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             return
         }
         if (content.empty) return
+        val childSilent = content.children.any { it.elementName == "silent" && it.namespace == Ns.SILENT }
         for (child in content.children) msg.addExtension(child)
         processMessage(msg, directionOverride = direction, decryptedBody = content.body,
-            senderDevice = content.deviceId.toLong(), trust = content.trust, encrypted = "omemo2")
+            senderDevice = content.deviceId.toLong(), trust = content.trust, encrypted = "omemo2",
+            silentOverride = childSilent)
     }
 
     private suspend fun saveUnreadableOmemo2(msg: Message, direction: Int? = null) {
@@ -1815,6 +1824,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         if (payload == null || payload is EncryptedPayload.Pgp) builder.setBody(body)
         builder.addOriginId(entity.originId.ifBlank { id })
         builder.addMarkdown()
+        if (entity.rawJson.contains("\"silent\":true")) builder.addSilent()
         if (!chat.isGroup) builder.addExtension(RawExtension("request", Ns.RECEIPTS, "<request xmlns='${Ns.RECEIPTS}'/>"))
         builder.addMarkable()
         if (core.settings.bool("chats.send_typing")) builder.addChatState("active")
@@ -1867,6 +1877,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private fun buildSceContent(chat: ChatEntity, entity: MessageEntity): String {
         val sb = StringBuilder()
         sb.append("<body xmlns='jabber:client'>").append(xmlEscape(entity.body)).append("</body>")
+        if (entity.rawJson.contains("\"silent\":true")) {
+            sb.append("<silent xmlns='").append(Ns.SILENT).append("'/>")
+        }
         if (entity.replyTo.isNotBlank()) {
             sb.append("<reply xmlns='").append(Ns.REPLY).append("' id='").append(xmlEscape(entity.replyTo))
                 .append("' to='").append(xmlEscape(chat.jid)).append("'>")

@@ -625,12 +625,98 @@ private fun ColorPickerDialog(spec: SettingSpec, current: String, onDismiss: () 
 @Composable
 fun SettingRow(vm: AppViewModel, spec: SettingSpec, value: String) {
     when (spec.type) {
-        SettingType.BOOL -> PanelListItem(
-            headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
-            supportingContent = if (spec.subtitle.isBlank()) null else ({ Text(spec.subtitle) }),
-            trailingContent = {
-                Switch(checked = value.toBoolean(), onCheckedChange = { vm.settings.set(spec.key, it) })
-            })
+        SettingType.BOOL -> {
+            val enabled = value.toBoolean()
+            if (spec.key == "chats.remote_locate") {
+                val context = LocalContext.current
+                val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                var permTick by remember { mutableIntStateOf(0) }
+                DisposableEffect(lifecycleOwner) {
+                    val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+                        if (ev == androidx.lifecycle.Lifecycle.Event.ON_RESUME) permTick++
+                    }
+                    lifecycleOwner.lifecycle.addObserver(obs)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+                }
+                val fineGranted = remember(permTick) {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context, android.Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+                val bgGranted = remember(permTick) {
+                    android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q ||
+                        androidx.core.content.ContextCompat.checkSelfPermission(
+                            context, android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+                val permLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { permTick++ }
+                fun openAppLocationSettings() {
+                    val intent = android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null)
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                }
+                Column {
+                    PanelListItem(
+                        headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = if (spec.subtitle.isBlank()) null else ({ Text(spec.subtitle) }),
+                        trailingContent = {
+                            Switch(checked = enabled, onCheckedChange = { on ->
+                                vm.settings.set(spec.key, on)
+                                if (on && !fineGranted) {
+                                    permLauncher.launch(arrayOf(
+                                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                        android.Manifest.permission.ACCESS_COARSE_LOCATION
+                                    ))
+                                }
+                            })
+                        }
+                    )
+                    if (enabled && (!fineGranted || !bgGranted)) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    if (!fineGranted) "Grant Location permission so /locate can read GPS."
+                                    else "Set Location permission to \"Allow all the time\" so /locate works in the background.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    if (!fineGranted) {
+                                        permLauncher.launch(arrayOf(
+                                            android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                            android.Manifest.permission.ACCESS_COARSE_LOCATION
+                                        ))
+                                    } else {
+                                        openAppLocationSettings()
+                                    }
+                                }) {
+                                    Text(if (!fineGranted) "Grant" else "Settings")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                PanelListItem(
+                    headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
+                    supportingContent = if (spec.subtitle.isBlank()) null else ({ Text(spec.subtitle) }),
+                    trailingContent = {
+                        Switch(checked = enabled, onCheckedChange = { vm.settings.set(spec.key, it) })
+                    })
+            }
+        }
         SettingType.CHOICE -> {
             var open by remember { mutableStateOf(false) }
             val label = spec.choices.firstOrNull { it.value.toString() == value }?.label ?: value
@@ -705,21 +791,158 @@ fun SettingRow(vm: AppViewModel, spec: SettingSpec, value: String) {
         }
         SettingType.TEXT, SettingType.LIST, SettingType.TIME_RANGE -> {
             var dialog by remember { mutableStateOf(false) }
-            PanelListItem(
-                headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
-                supportingContent = {
-                    Text(if (value.isBlank()) (spec.subtitle.ifBlank { "Default" }) else value.take(90),
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                },
-                trailingContent = { Icon(Icons.Filled.Edit, null) },
-                modifier = Modifier.clickable { dialog = true })
-            if (dialog) {
-                TextValueDialog(spec, value, onDismiss = { dialog = false }) {
-                    vm.settings.set(spec.key, it); dialog = false
+            if (spec.key == "chats.remote_locate_contacts") {
+                val selectedCount = value.split('\n', ',').map { it.trim() }.filter { it.isNotEmpty() }.size
+                val summary = if (selectedCount == 0) spec.subtitle
+                    else "$selectedCount trusted contact${if (selectedCount == 1) "" else "s"} selected"
+                PanelListItem(
+                    headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
+                    supportingContent = { Text(summary, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    trailingContent = { Icon(Icons.Filled.People, null) },
+                    modifier = Modifier.clickable { dialog = true })
+                if (dialog) {
+                    TrustedLocateContactsDialog(vm, value, onDismiss = { dialog = false }) { chosen ->
+                        vm.settings.set(spec.key, chosen); dialog = false
+                    }
+                }
+            } else {
+                PanelListItem(
+                    headlineContent = { Text(spec.title, style = MaterialTheme.typography.titleMedium) },
+                    supportingContent = {
+                        Text(if (value.isBlank()) (spec.subtitle.ifBlank { "Default" }) else value.take(90),
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    },
+                    trailingContent = { Icon(Icons.Filled.Edit, null) },
+                    modifier = Modifier.clickable { dialog = true })
+                if (dialog) {
+                    TextValueDialog(spec, value, onDismiss = { dialog = false }) {
+                        vm.settings.set(spec.key, it); dialog = false
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun TrustedLocateContactsDialog(
+    vm: AppViewModel,
+    value: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    val contacts by vm.contacts.collectAsState()
+    val chats by vm.chats.collectAsState()
+    val accounts by vm.accounts.collectAsState()
+    val ownJids = remember(accounts) { accounts.map { it.jid.lowercase() }.toSet() }
+    var selected by remember(value) {
+        mutableStateOf(
+            value.split('\n', ',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        )
+    }
+    var filter by remember { mutableStateOf("") }
+
+    data class PickerEntry(val jid: String, val name: String, val avatar: String)
+    val allEntries = remember(contacts, chats, ownJids, selected) {
+        val map = linkedMapOf<String, PickerEntry>()
+        contacts.forEach { c ->
+            val key = c.jid.trim().lowercase()
+            if (key.isNotEmpty() && key !in ownJids) {
+                map[key] = PickerEntry(key, c.name.ifBlank { key }, c.avatar)
+            }
+        }
+        chats.filter { !it.isGroup }.forEach { ch ->
+            val key = ch.jid.trim().lowercase()
+            if (key.isNotEmpty() && key !in ownJids && key !in map) {
+                map[key] = PickerEntry(key, ch.displayName.ifBlank { key }, ch.avatar)
+            }
+        }
+        selected.forEach { key ->
+            if (key !in map) map[key] = PickerEntry(key, key, "")
+        }
+        map.values.sortedWith(compareByDescending<PickerEntry> { it.jid in selected }.thenBy { it.name.lowercase() })
+    }
+    val q = filter.trim().lowercase()
+    val shown = if (q.isEmpty()) allEntries else allEntries.filter {
+        it.name.lowercase().contains(q) || it.jid.contains(q)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Trusted contacts for /locate") },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                Text(
+                    "Selected contacts can send /locate in a direct chat to request this phone's one-time location.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = filter,
+                    onValueChange = { filter = it },
+                    placeholder = { Text("Search contacts or enter JID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    trailingIcon = if (q.contains('@') && q !in selected) ({
+                        IconButton(onClick = {
+                            selected = selected + q
+                            filter = ""
+                        }) { Icon(Icons.Filled.Add, "Add address") }
+                    }) else null
+                )
+                Spacer(Modifier.height(8.dp))
+                if (shown.isEmpty()) {
+                    Text(
+                        "No matching contacts. Type a full XMPP address above to add one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                        items(shown, key = { it.jid }) { entry ->
+                            val isChecked = entry.jid in selected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selected = if (isChecked) selected - entry.jid else selected + entry.jid
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selected = if (checked) selected + entry.jid else selected - entry.jid
+                                    }
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Avatar(entry.name, 32, photo = entry.avatar)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(entry.name, style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (entry.name != entry.jid) {
+                                        Text(entry.jid, style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(selected.sorted().joinToString("\n")) }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

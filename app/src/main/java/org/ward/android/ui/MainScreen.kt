@@ -217,6 +217,8 @@ fun MainScreen(vm: AppViewModel, onAddAccount: () -> Unit) {
                     Box {
                         IconButton(onClick = { overflowMenu = true }) { Icon(Icons.Filled.MoreVert, "More") }
                         DropdownMenu(expanded = overflowMenu, onDismissRequest = { overflowMenu = false }) {
+                            DropdownMenuItem(text = { Text("Saved Messages") }, leadingIcon = { Icon(Icons.Filled.Bookmark, null) },
+                                onClick = { overflowMenu = false; vm.openSavedMessages(accountFilter) })
                             DropdownMenuItem(text = { Text("Settings") }, leadingIcon = { Icon(Icons.Filled.Settings, null) },
                                 onClick = { overflowMenu = false; settingsPage = null; screen = "settings" })
                             DropdownMenuItem(text = { Text("New group") }, leadingIcon = { Icon(Icons.Filled.GroupAdd, null) },
@@ -344,6 +346,14 @@ fun MainScreen(vm: AppViewModel, onAddAccount: () -> Unit) {
                 ) {
                     addSheet = false
                     dialog = "new"
+                }
+                AddAction(
+                    icon = Icons.Outlined.BookmarkBorder,
+                    label = "Saved Messages",
+                    modifier = Modifier.weight(1f)
+                ) {
+                    addSheet = false
+                    vm.openSavedMessages(accountFilter)
                 }
             }
         }

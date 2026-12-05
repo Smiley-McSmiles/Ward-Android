@@ -1,0 +1,8 @@
+Ward 1.1.3:
+- Added native LaTeX math rendering for inline ($...$, \(...\)) and display ($$...$$, \[...\]) formulas with stacked fractions, integrals/summations, square roots, matrices, and Save (.tex) / Copy LaTeX buttons.
+- Added tappable Markdown task checkboxes directly in messages (syncing outgoing messages via XEP-0308 and persisting received toggles locally).
+- Added zebra-striped Markdown tables with Save as CSV and Copy as CSV buttons, plus code block line numbers, a word-wrap toggle, and language-aware Save buttons (.py, .sh, .kt, etc.).
+- Added a Saved Messages shortcut (+ sheet and overflow menu) for encrypted cross-device notes to self, and Draft: preview indicators in the chat list.
+- Added long-press on the Send button for Silent Send and Schedule Send, with tappable in-chat scheduled message bubbles to edit text/time, send now, or delete.
+- Added opt-in "Find My Phone via /locate" (Settings → Chats → Sharing) with an optional trusted-contacts allowlist: sending /locate in Saved Messages or from an allowlisted contact replies with a one-time encrypted location and battery percentage.
+- Fixed attachment forwarding to re-upload files instead of forwarding raw aesgcm:// links.

@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.ward.android.WardCore
 
@@ -20,7 +22,8 @@ data class ScheduledMessage(
     val accountId: Long,
     val text: String,
     val at: Long,
-    val attempts: Int = 0
+    val attempts: Int = 0,
+    val silent: Boolean = false
 )
 
 /**
@@ -46,6 +49,11 @@ object ScheduledSendStore {
     }
 
     private val lock = Any()
+    private val _version = MutableStateFlow(0L)
+    val version: StateFlow<Long> = _version
+
+    fun forChat(context: Context, chatId: Long): List<ScheduledMessage> =
+        all(context).filter { it.chatId == chatId }.sortedBy { it.at }
 
     fun add(context: Context, message: ScheduledMessage) {
         synchronized(lock) {
@@ -53,12 +61,32 @@ object ScheduledSendStore {
             save(context, next, commit = false)
         }
         schedule(context, message)
+        _version.value = _version.value + 1
+    }
+
+    fun update(context: Context, message: ScheduledMessage) {
+        add(context, message)
+    }
+
+    fun cancel(context: Context, id: String) {
+        val alarm = context.getSystemService(AlarmManager::class.java)
+        val intent = Intent(context, ScheduledSendReceiver::class.java)
+            .setData(android.net.Uri.parse("ward://scheduled/$id"))
+            .putExtra(ScheduledSendReceiver.EXTRA_ID, id)
+        val pending = PendingIntent.getBroadcast(context, id.hashCode(), intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+        if (pending != null) {
+            alarm?.cancel(pending)
+            pending.cancel()
+        }
+        remove(context, id, commit = false)
     }
 
     fun remove(context: Context, id: String, commit: Boolean = false) {
         synchronized(lock) {
             save(context, all(context).filterNot { it.id == id }, commit = commit)
         }
+        _version.value = _version.value + 1
     }
 
     private fun save(context: Context, messages: List<ScheduledMessage>, commit: Boolean = false) {
@@ -115,7 +143,7 @@ object ScheduledSendStore {
             }
             return false
         }
-        val sent = runCatching { core.sendText(chat, message.text, null) }.isSuccess
+        val sent = runCatching { core.sendText(chat, message.text, null, silent = message.silent) }.isSuccess
         if (sent) {
             remove(context, id, commit = true)
             return true

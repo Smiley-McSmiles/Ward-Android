@@ -214,13 +214,21 @@ fun ChatRow(
             },
             supportingContent = if (showPreview) ({
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val hasDraft = typing.isBlank() && chat.draft.isNotBlank()
+                    val draftLine = if (hasDraft) chat.draft.lineSequence().firstOrNull()?.trim().orEmpty() else ""
                     val preview = when {
                         typing.isNotBlank() -> "$typing is typing…"
+                        hasDraft -> "Draft: $draftLine"
                         chat.preview.isNotBlank() -> if (chat.isGroup) "${chat.previewSender}: ${chat.preview}" else chat.preview
                         else -> "No messages yet"
                     }
+                    val previewColor = when {
+                        typing.isNotBlank() -> MaterialTheme.colorScheme.primary
+                        hasDraft -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Text(preview, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-                        fontSize = 14.sp, color = if (typing.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 14.sp, color = previewColor,
                         fontWeight = if (chat.unread > 0) FontWeight.Medium else FontWeight.Normal)
                     if (chat.mutedUntil == -1L || chat.mutedUntil > System.currentTimeMillis()) Icon(Icons.Filled.NotificationsOff, null, Modifier.size(15.dp))
                     if (chat.unread > 0) {

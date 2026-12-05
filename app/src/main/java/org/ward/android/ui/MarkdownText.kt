@@ -1,17 +1,30 @@
 package org.ward.android.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.WrapText
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.ward.android.util.AppLockStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,30 +43,169 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+private data class TaskItem(val checked: Boolean, val text: String, val index: Int, val indent: Int)
+
 private sealed class Block {
     data class Paragraph(val text: String) : Block()
     data class Heading(val level: Int, val text: String) : Block()
     data object Rule : Block()
     data class Code(val lang: String, val text: String) : Block()
+    data class Math(val tex: String) : Block()
     data class Quote(val lines: List<String>) : Block()
     data class Bullet(val items: List<String>) : Block()
+    data class TaskList(val items: List<TaskItem>) : Block()
     data class Table(val rows: List<List<String>>) : Block()
+}
+
+private val TASK_LINE_RE = Regex("^(\\s*(?:[-*+]|\\d+[.)])\\s+\\[)([ xX])(\\]\\s+)(.*)$")
+
+fun toggleTaskInMarkdown(text: String, taskIndex: Int): String? {
+    if (taskIndex < 0) return null
+    val crlf = text.contains("\r\n")
+    val lines = text.replace("\r\n", "\n").split('\n').toMutableList()
+    var inFence = false
+    var seen = 0
+    for (i in lines.indices) {
+        val trimmed = lines[i].trimStart()
+        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+            inFence = !inFence
+            continue
+        }
+        if (inFence) continue
+        val m = TASK_LINE_RE.matchEntire(lines[i]) ?: continue
+        if (seen == taskIndex) {
+            val toggled = if (m.groupValues[2].equals("x", ignoreCase = true)) " " else "x"
+            lines[i] = "${m.groupValues[1]}$toggled${m.groupValues[3]}${m.groupValues[4]}"
+            return lines.joinToString(if (crlf) "\r\n" else "\n")
+        }
+        seen++
+    }
+    return null
+}
+
+private fun tableToCsv(rows: List<List<String>>): String =
+    rows.joinToString("\n") { row ->
+        row.joinToString(",") { cell ->
+            if (cell.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
+                "\"${cell.replace("\"", "\"\"")}\""
+            } else {
+                cell
+            }
+        }
+    }
+
+private val CODE_EXTENSIONS = mapOf(
+    "python" to "py", "py" to "py", "python3" to "py",
+    "bash" to "sh", "sh" to "sh", "shell" to "sh", "zsh" to "sh", "fish" to "sh",
+    "javascript" to "js", "js" to "js", "mjs" to "js", "cjs" to "js",
+    "typescript" to "ts", "ts" to "ts", "mts" to "ts",
+    "tsx" to "tsx", "jsx" to "jsx",
+    "kotlin" to "kt", "kt" to "kt", "kts" to "kts",
+    "java" to "java",
+    "c" to "c", "h" to "h",
+    "cpp" to "cpp", "c++" to "cpp", "cc" to "cpp", "cxx" to "cpp", "hpp" to "hpp",
+    "csharp" to "cs", "cs" to "cs", "c#" to "cs",
+    "go" to "go", "golang" to "go",
+    "rust" to "rs", "rs" to "rs",
+    "ruby" to "rb", "rb" to "rb",
+    "php" to "php",
+    "swift" to "swift",
+    "dart" to "dart",
+    "scala" to "scala",
+    "lua" to "lua",
+    "perl" to "pl", "pl" to "pl",
+    "r" to "r",
+    "sql" to "sql",
+    "html" to "html", "htm" to "html",
+    "css" to "css", "scss" to "scss", "sass" to "sass",
+    "xml" to "xml", "svg" to "svg",
+    "json" to "json", "jsonc" to "json",
+    "yaml" to "yaml", "yml" to "yaml",
+    "toml" to "toml",
+    "ini" to "ini", "conf" to "conf", "cfg" to "cfg",
+    "markdown" to "md", "md" to "md",
+    "diff" to "diff", "patch" to "patch",
+    "powershell" to "ps1", "ps1" to "ps1", "pwsh" to "ps1",
+    "bat" to "bat", "batch" to "bat", "cmd" to "bat",
+    "zig" to "zig",
+    "nix" to "nix",
+    "haskell" to "hs", "hs" to "hs",
+    "elixir" to "ex", "ex" to "ex", "exs" to "exs",
+    "clojure" to "clj", "clj" to "clj",
+    "proto" to "proto", "protobuf" to "proto",
+    "graphql" to "graphql", "gql" to "graphql",
+    "csv" to "csv",
+    "txt" to "txt", "text" to "txt", "plaintext" to "txt",
+)
+
+fun codeFilename(language: String): String {
+    val token = language.trim().lowercase().substringBefore(' ').substringBefore('{').trim()
+    return when (token) {
+        "dockerfile", "docker" -> "Dockerfile"
+        "makefile", "make" -> "Makefile"
+        else -> "snippet.${CODE_EXTENSIONS[token] ?: "txt"}"
+    }
 }
 
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.onSurface,
-                 largeEmoji: Boolean = true, onLongPress: (() -> Unit)? = null) {
+                 largeEmoji: Boolean = true, onLongPress: (() -> Unit)? = null,
+                 onToggleTask: ((Int) -> Unit)? = null) {
     val blocks = remember(text) { parseBlocks(text) }
+    val hasSaveable = remember(blocks) { blocks.any { it is Block.Code || it is Block.Table || it is Block.Math } }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pendingSave by remember { mutableStateOf<String?>(null) }
+    val saveLauncher = if (hasSaveable) {
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+            AppLockStore.endExternalActivity()
+            val payload = pendingSave
+            pendingSave = null
+            if (uri == null || payload == null) return@rememberLauncherForActivityResult
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(payload.toByteArray(Charsets.UTF_8))
+                        } != null
+                    }.getOrDefault(false)
+                }
+                android.widget.Toast.makeText(
+                    context,
+                    if (ok) "File saved" else "Could not save file",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    } else null
     Column(modifier) {
         for (b in blocks) {
             when (b) {
                 is Block.Code -> {
-                    val context = LocalContext.current
                     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                     val palette = remember(dark) { highlightPalette(dark) }
                     val code = b.text.trimEnd()
                     val highlighted = remember(code, b.lang, dark) { highlightCode(code, b.lang, palette) }
                     val language = b.lang.trim().substringBefore(' ').substringBefore('{').ifBlank { "code" }
+                    var wrapped by remember(b.text) { mutableStateOf(false) }
+                    val highlightedLines = remember(highlighted) {
+                        val out = mutableListOf<AnnotatedString>()
+                        val s = highlighted.text
+                        var start = 0
+                        while (start <= s.length) {
+                            val nl = s.indexOf('\n', start)
+                            if (nl < 0) {
+                                out.add(highlighted.subSequence(start, s.length))
+                                break
+                            }
+                            out.add(highlighted.subSequence(start, nl))
+                            start = nl + 1
+                        }
+                        out
+                    }
+                    val lineCount = highlightedLines.size.coerceAtLeast(1)
+                    val gutterWidth = ((lineCount.toString().length * 9) + 12).dp
+                    val gutterColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Column(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 4.dp)) {
@@ -61,18 +213,82 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                                 Text(language.uppercase(), style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
                                     modifier = Modifier.weight(1f).padding(top = 4.dp))
+                                IconButton(onClick = { wrapped = !wrapped }) {
+                                    Icon(
+                                        Icons.Filled.WrapText,
+                                        "Toggle word wrap",
+                                        tint = if (wrapped) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    pendingSave = code
+                                    AppLockStore.beginExternalActivity()
+                                    saveLauncher?.launch(codeFilename(b.lang))
+                                }) { Icon(Icons.Filled.Download, "Save code") }
                                 IconButton(onClick = {
                                     context.copyText(code)
                                     android.widget.Toast.makeText(context, "Code copied", android.widget.Toast.LENGTH_SHORT).show()
                                 }) { Icon(Icons.Filled.ContentCopy, "Copy code") }
                             }
-                            Text(highlighted, fontFamily = FontFamily.Monospace, fontSize = 13.sp,
-                                color = palette.plain,
-                                modifier = Modifier.fillMaxWidth().padding(end = 6.dp, bottom = 6.dp)
-                                    .bubbleLongPress(onLongPress))
+                            if (wrapped) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(end = 6.dp, bottom = 6.dp)
+                                        .bubbleLongPress(onLongPress)
+                                ) {
+                                    highlightedLines.forEachIndexed { idx, lineText ->
+                                        Row(Modifier.fillMaxWidth()) {
+                                            Text(
+                                                "${idx + 1}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                color = gutterColor,
+                                                modifier = Modifier.width(gutterWidth).padding(end = 8.dp)
+                                            )
+                                            Text(
+                                                lineText,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.sp,
+                                                color = palette.plain,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(end = 6.dp, bottom = 6.dp)
+                                        .bubbleLongPress(onLongPress)
+                                ) {
+                                    Text(
+                                        (1..lineCount).joinToString("\n"),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        color = gutterColor,
+                                        modifier = Modifier.width(gutterWidth).padding(end = 8.dp)
+                                    )
+                                    Text(
+                                        highlighted,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 13.sp,
+                                        color = palette.plain,
+                                        softWrap = false,
+                                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+                is Block.Math -> DisplayMathBlock(
+                    tex = b.tex,
+                    color = color,
+                    onLongPress = onLongPress,
+                    onSave = {
+                        pendingSave = b.tex
+                        AppLockStore.beginExternalActivity()
+                        saveLauncher?.launch("formula.tex")
+                    }
+                )
                 is Block.Quote -> Row(Modifier.padding(vertical = 2.dp)) {
                     Box(Modifier.width(3.dp).heightIn(min = 18.dp).background(MaterialTheme.colorScheme.primary))
                     Spacer(Modifier.width(8.dp))
@@ -88,20 +304,99 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                         }
                     }
                 }
-                is Block.Table -> Column(Modifier.padding(vertical = 4.dp)) {
-                    b.rows.forEachIndexed { i, row ->
-                        Row(Modifier.fillMaxWidth()) {
-                            row.forEach { cell ->
-                                // Cells go through the inline parser too, so **bold**, *italic* and `code`
-                                // work inside a table instead of showing their markers.
-                                InlineMarkdown(cell, color,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontWeight = if (i == 0) FontWeight.Bold else FontWeight.Normal),
-                                    modifier = Modifier.weight(1f).padding(4.dp),
-                                    onLongPress = onLongPress)
+                is Block.TaskList -> Column(Modifier.padding(vertical = 2.dp)) {
+                    b.items.forEach { item ->
+                        val startPad = ((item.indent / 2).coerceAtMost(4) * 14).dp
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = startPad, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            val boxModifier = Modifier
+                                .padding(end = 8.dp)
+                                .pointerInput(item.index, onToggleTask, onLongPress) {
+                                    detectTapGestures(
+                                        onTap = { onToggleTask?.invoke(item.index) },
+                                        onLongPress = { onLongPress?.invoke() }
+                                    )
+                                }
+                                .padding(top = 2.dp, bottom = 2.dp, end = 2.dp)
+                            Box(boxModifier) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .background(
+                                            if (item.checked) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            RoundedCornerShape(4.dp)
+                                        )
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (item.checked) MaterialTheme.colorScheme.primary
+                                            else color.copy(alpha = 0.55f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (item.checked) {
+                                        Icon(
+                                            Icons.Filled.Done,
+                                            contentDescription = "Checked",
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            InlineMarkdown(
+                                item.text,
+                                color = if (item.checked) color.copy(alpha = 0.72f) else color,
+                                modifier = Modifier.weight(1f),
+                                onLongPress = onLongPress
+                            )
+                        }
+                    }
+                }
+                is Block.Table -> {
+                    val csv = remember(b.rows) { tableToCsv(b.rows) }
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                            Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("TABLE", style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                                    modifier = Modifier.weight(1f))
+                                IconButton(onClick = {
+                                    pendingSave = csv
+                                    AppLockStore.beginExternalActivity()
+                                    saveLauncher?.launch("table.csv")
+                                }) { Icon(Icons.Filled.Download, "Save table as CSV") }
+                                IconButton(onClick = {
+                                    context.copyText(csv)
+                                    android.widget.Toast.makeText(context, "Table copied as CSV",
+                                        android.widget.Toast.LENGTH_SHORT).show()
+                                }) { Icon(Icons.Filled.ContentCopy, "Copy table as CSV") }
+                            }
+                            HorizontalDivider()
+                            b.rows.forEachIndexed { i, row ->
+                                val rowBg = when {
+                                    i == 0 -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                                    i % 2 == 0 -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
+                                    else -> Color.Transparent
+                                }
+                                Row(Modifier.fillMaxWidth().background(rowBg).padding(horizontal = 6.dp)) {
+                                    row.forEach { cell ->
+                                        // Cells go through the inline parser too, so **bold**, *italic* and `code`
+                                        // work inside a table instead of showing their markers.
+                                        InlineMarkdown(cell, color,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontWeight = if (i == 0) FontWeight.Bold else FontWeight.Normal),
+                                            modifier = Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 5.dp),
+                                            onLongPress = onLongPress)
+                                    }
+                                }
+                                if (i == 0) HorizontalDivider()
                             }
                         }
-                        if (i == 0) HorizontalDivider()
                     }
                 }
                 is Block.Rule -> {
@@ -181,15 +476,52 @@ private fun parseBlocks(text: String): List<Block> {
     val out = mutableListOf<Block>()
     val lines = text.replace("\r\n", "\n").split('\n')
     var i = 0
+    var taskIndex = 0
     while (i < lines.size) {
         val line = lines[i]
-        if (line.trimStart().startsWith("```")) {
-            val lang = line.trim().removePrefix("```")
+        if (line.trimStart().startsWith("```") || line.trimStart().startsWith("~~~")) {
+            val fence = if (line.trimStart().startsWith("~~~")) "~~~" else "```"
+            val lang = line.trim().removePrefix(fence)
             i++
             val code = mutableListOf<String>()
-            while (i < lines.size && !lines[i].trimStart().startsWith("```")) { code.add(lines[i]); i++ }
+            while (i < lines.size && !lines[i].trimStart().startsWith(fence)) { code.add(lines[i]); i++ }
             i++
             out.add(Block.Code(lang, code.joinToString("\n")))
+        } else if (line.trimStart().startsWith("$$") || line.trimStart().startsWith("\\[")) {
+            val trimmed = line.trimStart()
+            val opener = if (trimmed.startsWith("$$")) "$$" else "\\["
+            val closer = if (opener == "$$") "$$" else "\\]"
+            val firstRest = trimmed.removePrefix(opener)
+            val endIdx = firstRest.indexOf(closer)
+            if (endIdx >= 0 && firstRest.substring(endIdx + 2).isBlank()) {
+                val tex = firstRest.substring(0, endIdx).trim()
+                if (tex.isNotEmpty()) out.add(Block.Math(tex))
+                i++
+            } else {
+                val mathLines = mutableListOf<String>()
+                if (firstRest.isNotBlank()) mathLines.add(firstRest)
+                var j = i + 1
+                var found = false
+                while (j < lines.size) {
+                    val cIdx = lines[j].indexOf(closer)
+                    if (cIdx >= 0 && lines[j].substring(cIdx + 2).isBlank()) {
+                        val before = lines[j].substring(0, cIdx)
+                        if (before.isNotBlank()) mathLines.add(before)
+                        found = true
+                        j++
+                        break
+                    }
+                    mathLines.add(lines[j])
+                    j++
+                }
+                if (found && mathLines.isNotEmpty()) {
+                    out.add(Block.Math(mathLines.joinToString("\n").trim()))
+                    i = j
+                } else {
+                    out.add(Block.Paragraph(line))
+                    i++
+                }
+            }
         } else if (line.trimStart().startsWith(">")) {
             val q = mutableListOf<String>()
             while (i < lines.size && lines[i].trimStart().startsWith(">")) {
@@ -204,10 +536,21 @@ private fun parseBlocks(text: String): List<Block> {
                 rows.add(lines[i].trim().trim('|').split('|').map { it.trim() }); i++
             }
             out.add(Block.Table(rows))
+        } else if (TASK_LINE_RE.matches(line)) {
+            val items = mutableListOf<TaskItem>()
+            while (i < lines.size) {
+                val m = TASK_LINE_RE.matchEntire(lines[i]) ?: break
+                val indent = lines[i].length - lines[i].trimStart().length
+                val checked = m.groupValues[2].equals("x", ignoreCase = true)
+                items.add(TaskItem(checked, m.groupValues[4], taskIndex++, indent))
+                i++
+            }
+            out.add(Block.TaskList(items))
         } else if (line.trimStart().startsWith("- ") || line.trimStart().startsWith("* ") ||
             line.trimStart().matches(Regex("^\\d+[.)] .*"))) {
             val items = mutableListOf<String>()
-            while (i < lines.size && (lines[i].trimStart().startsWith("- ") || lines[i].trimStart().startsWith("* ") ||
+            while (i < lines.size && !TASK_LINE_RE.matches(lines[i]) &&
+                (lines[i].trimStart().startsWith("- ") || lines[i].trimStart().startsWith("* ") ||
                     lines[i].trimStart().matches(Regex("^\\d+[.)] .*")))) {
                 items.add(lines[i].trimStart().replaceFirst(Regex("^([-*]|\\d+[.)]) "), "")); i++
             }
@@ -224,7 +567,10 @@ private fun parseBlocks(text: String): List<Block> {
         } else {
             val p = mutableListOf<String>()
             while (i < lines.size && lines[i].isNotBlank() && !lines[i].trimStart().startsWith("```") &&
+                !lines[i].trimStart().startsWith("~~~") &&
+                !lines[i].trimStart().startsWith("$$") && !lines[i].trimStart().startsWith("\\[") &&
                 !lines[i].trimStart().startsWith(">") && !lines[i].trimStart().startsWith("|") &&
+                !TASK_LINE_RE.matches(lines[i]) &&
                 !lines[i].trimStart().startsWith("- ") && !lines[i].trimStart().startsWith("* ") &&
                 headingMatch(lines[i]) == null && !isRule(lines[i])) {
                 p.add(lines[i]); i++
@@ -258,6 +604,17 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
     var i = 0
     while (i < src.length) {
         val c = src[i]
+        // Inline LaTeX \( ... \)
+        if (c == '\\' && i + 1 < src.length && src[i + 1] == '(') {
+            val end = src.indexOf("\\)", i + 2)
+            if (end > i + 2) {
+                val inner = src.substring(i + 2, end).trim()
+                if (inner.isNotEmpty()) {
+                    appendLatexInline(b, inner, base)
+                    i = end + 2; continue
+                }
+            }
+        }
         // Backslash escapes the next punctuation character.
         if (c == '\\' && i + 1 < src.length) {
             append(src[i + 1].toString(), base); i += 2; continue
@@ -271,6 +628,31 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
                 append(inner, merge(base, codeStyle))
                 b.addStringAnnotation("CODE", inner, start, b.length)
                 i = end + 1; continue
+            }
+        }
+        // Inline LaTeX $ ... $ (strict rules to avoid currency like $5 or $10 and $20)
+        if (c == '$' && i + 1 < src.length && src[i + 1] != '$' && !src[i + 1].isWhitespace()) {
+            var j = i + 1
+            var closeIdx = -1
+            while (j < src.length) {
+                if (src[j] == '\\' && j + 1 < src.length) {
+                    j += 2; continue
+                }
+                if (src[j] == '$') {
+                    if (j > i + 1 && !src[j - 1].isWhitespace() &&
+                        (j + 1 >= src.length || !src[j + 1].isDigit())) {
+                        closeIdx = j
+                    }
+                    break
+                }
+                j++
+            }
+            if (closeIdx > i + 1) {
+                val inner = src.substring(i + 1, closeIdx)
+                if (inner.isNotBlank()) {
+                    appendLatexInline(b, inner, base)
+                    i = closeIdx + 1; continue
+                }
             }
         }
         // [label](url)

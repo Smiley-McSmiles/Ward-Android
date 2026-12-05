@@ -61,12 +61,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         selectChat(chat.id)
     }
 
-    fun send(text: String, replyTo: MessageEntity? = null) {
+    fun openSavedMessages(accountId: Long? = null) = viewModelScope.launch {
+        val list = accounts.value
+        val acc = (if (accountId != null) list.firstOrNull { it.id == accountId } else null)
+            ?: list.firstOrNull { it.enabled } ?: list.firstOrNull() ?: return@launch
+        val chat = core.openSavedMessages(acc.id) ?: return@launch
+        selectChat(chat.id)
+    }
+
+    fun send(text: String, replyTo: MessageEntity? = null, silent: Boolean = false) {
         if (text.isBlank()) return
         viewModelScope.launch {
             val chat = activeChatOrLoad() ?: return@launch
             runCatching {
-                core.sendText(chat, text.trimEnd(), replyTo)
+                core.sendText(chat, text.trimEnd(), replyTo, silent = silent)
                 core.dao.setDraft(chat.id, "")
             }
         }
@@ -115,6 +123,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val chat = activeChatOrLoad() ?: return@launch
             runCatching { core.edit(chat, msg, text) }
+        }
+    }
+    fun toggleTask(msg: MessageEntity, taskIndex: Int) {
+        viewModelScope.launch {
+            val chat = activeChatOrLoad() ?: return@launch
+            runCatching { core.toggleTask(chat, msg, taskIndex) }
         }
     }
     fun retract(msg: MessageEntity, everyone: Boolean) {
@@ -188,6 +202,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         core.session(chat.accountId)?.setSubject(chat, subject)
     }
     fun setPinned(chat: ChatEntity, pinned: Boolean) = viewModelScope.launch { core.setPinned(chat, pinned) }
+    fun renameChat(chat: ChatEntity, name: String) = viewModelScope.launch { core.dao.updateChat(chat.copy(name = name.trim())) }
     fun setMuted(chat: ChatEntity, until: Long) = viewModelScope.launch { core.setMuted(chat, until) }
     fun setArchived(chat: ChatEntity, archived: Boolean) = viewModelScope.launch { core.setArchived(chat, archived) }
     fun setArchivedAll(chats: List<ChatEntity>, archived: Boolean, onDone: () -> Unit = {}) = viewModelScope.launch {

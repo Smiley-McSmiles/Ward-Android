@@ -104,6 +104,12 @@ object SettingsSchema {
         b("chats.show_typing", "Show typing indicators", "", "chats", "Sharing", true),
         b("chats.send_markers", "Send read markers", "", "chats", "Sharing", true),
         b("chats.send_receipts", "Send delivery receipts", "", "chats", "Sharing", true),
+        b("chats.remote_locate", "Find My Phone via /locate",
+            "Reply with one-time location and battery when /locate is sent to Saved Messages or by a trusted contact",
+            "chats", "Sharing", false),
+        l("chats.remote_locate_contacts", "Trusted contacts for /locate",
+            "XMPP addresses (one per line) allowed to ping this phone with /locate in a direct chat",
+            "chats", "Sharing", emptyList()),
 
         // --------------------------------------------------------------- Calls
         b("calls.enabled", "Audio and video calls", "Contacts can call you, and you them, on this device", "calls", "Calls", true),

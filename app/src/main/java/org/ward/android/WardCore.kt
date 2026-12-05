@@ -330,7 +330,8 @@ class WardCore private constructor(val context: Context) {
         return "omemo"
     }
 
-    suspend fun sendText(chat: ChatEntity, text: String, replyTo: MessageEntity? = null): MessageEntity {
+    suspend fun sendText(chat: ChatEntity, text: String, replyTo: MessageEntity? = null,
+                         silent: Boolean = false): MessageEntity {
         val acc = dao.account(chat.accountId) ?: error("No account")
         val id = JidUtil.randomId()
         val initialEnc = effectiveEncryption(chat, acc).let { if (it == "off") "" else it }
@@ -341,7 +342,8 @@ class WardCore private constructor(val context: Context) {
             replyTo = replyTo?.stanzaId ?: "",
             replyPreview = replyTo?.let { if (it.kind == "me") it.body.removePrefix("/me ").trimStart() else it.body } ?: "",
             replyAuthor = replyTo?.senderName ?: "",
-            status = 0)
+            status = 0,
+            rawJson = if (silent) "{\"silent\":true}" else "")
         val localId = dao.insertMessage(msg)
         val stored = msg.copy(id = localId)
         touchChat(chat, stored, outgoing = true)
@@ -353,23 +355,34 @@ class WardCore private constructor(val context: Context) {
     }
 
     /**
-     * Forward a message to another chat. Text is copied as-is; attachments are forwarded as
-     * their existing links (the encrypted aesgcm link keeps its key in the fragment), so files do
-     * not need to be uploaded again.
+     * Forward a message to another chat. Text is copied as-is; attachments are re-sent as proper
+     * file/image messages (using the cached/downloaded decrypted file) rather than raw aesgcm links.
      */
     suspend fun forward(target: ChatEntity, message: MessageEntity) {
         val type = object : TypeToken<List<Map<String, Any>>>() {}.type
         val atts: List<Map<String, Any>> = runCatching { gson.fromJson<List<Map<String, Any>>>(message.attachmentsJson, type) }
             .getOrNull() ?: emptyList()
         val names = atts.mapNotNull { it["name"]?.toString() }.toSet()
-        val parts = mutableListOf<String>()
-        if (message.body.isNotBlank() && message.body !in names) parts.add(message.body)
-        for (a in atts) {
-            val url = a["url"]?.toString()?.takeIf { it.isNotBlank() } ?: continue
-            // An aesgcm link has to stand alone in the body, or other clients print it as text.
-            parts.add(url)
+        val urls = atts.mapNotNull { it["url"]?.toString()?.trim() }.toSet()
+        val body = message.body.trim()
+        if (body.isNotBlank() && body !in names && body !in urls) {
+            sendText(target, message.body)
         }
-        if (parts.isNotEmpty()) sendText(target, parts.joinToString("\n\n"))
+        val fallbackUrls = mutableListOf<String>()
+        for (a in atts) {
+            val url = a["url"]?.toString()?.takeIf { it.isNotBlank() } ?: ""
+            val name = a["name"]?.toString()?.takeIf { it.isNotBlank() } ?: "file"
+            val mime = a["mime"]?.toString() ?: org.ward.android.xmpp.guessMime(name)
+            val localPath = a["local"]?.toString()?.takeIf { it.isNotBlank() }
+            val existing = localPath?.let { File(it) }?.takeIf { it.isFile }
+            val file = existing ?: (if (url.isNotBlank()) localFile(url, name, mime) else null)
+            if (file != null && file.isFile) {
+                sendFile(target, Uri.fromFile(file))
+            } else if (url.isNotBlank()) {
+                fallbackUrls.add(url)
+            }
+        }
+        if (fallbackUrls.isNotEmpty()) sendText(target, fallbackUrls.joinToString("\n\n"))
     }
 
     suspend fun touchChat(chat: ChatEntity, msg: MessageEntity, outgoing: Boolean = false, notify: Boolean = true) {
@@ -389,7 +402,7 @@ class WardCore private constructor(val context: Context) {
             previewSender = if (outgoing) "You" else msg.senderName.ifBlank { msg.sender },
             unread = newUnread, mentions = newMentions, draft = if (active) chat.draft else chat.draft)
         dao.updateChat(updated)
-        if (!outgoing && notify && !active) {
+        if (!outgoing && notify && !active && !msg.rawJson.contains("\"silent\":true")) {
             if (settings.bool("notify.enabled")) {
                 dao.account(chat.accountId)?.let { notificationSink?.invoke(msg, updated, it) }
             }
@@ -412,6 +425,141 @@ class WardCore private constructor(val context: Context) {
 
     suspend fun updateMessage(m: MessageEntity) = dao.updateMessage(m)
     suspend fun message(id: Long) = dao.message(id)
+
+    @Volatile private var lastLocateReplyAt = 0L
+
+    suspend fun maybeRespondToRemoteLocate(chat: ChatEntity, account: AccountEntity, msg: MessageEntity) {
+        if (!settings.bool("chats.remote_locate")) return
+        if (chat.isGroup) return
+        val isSelf = chat.jid.equals(account.jid, ignoreCase = true)
+        if (!isSelf) {
+            // Only respond to incoming /locate from explicitly allowlisted contacts in direct chats.
+            if (msg.direction != 0) return
+            val allowed = settings.list("chats.remote_locate_contacts").map { it.lowercase(java.util.Locale.US) }.toSet()
+            if (chat.jid.lowercase(java.util.Locale.US) !in allowed) return
+        }
+        val cmd = msg.body.trim().lowercase(java.util.Locale.US)
+        if (cmd != "/locate" && cmd != "!locate") return
+        val now = System.currentTimeMillis()
+        // Only respond to live recent requests (never MAM history) and rate-limit to once per 10s.
+        if (now - msg.timestamp > 120_000L) return
+        if (now - lastLocateReplyAt < 10_000L) return
+        lastLocateReplyAt = now
+
+        val model = android.os.Build.MODEL.ifBlank { "Android device" }
+        val bm = context.getSystemService(android.os.BatteryManager::class.java)
+        val pct = bm?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        val batteryText = if (pct in 0..100) " (Battery: $pct%)" else ""
+
+        val fine = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val coarse = androidx.core.content.ContextCompat.checkSelfPermission(
+            context, android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val replySilent = msg.rawJson.contains("\"silent\":true")
+        if (!fine && !coarse) {
+            sendText(chat, "📍 $model$batteryText — Location permission is not granted to Ward on this device.", silent = replySilent)
+            return
+        }
+
+        val loc = readOneTimeLocation(fine)
+        val bgGranted = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q ||
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val reply = if (loc != null) {
+            val lat = String.format(java.util.Locale.US, "%.6f", loc.latitude)
+            val lon = String.format(java.util.Locale.US, "%.6f", loc.longitude)
+            val acc = if (loc.hasAccuracy()) " (±${loc.accuracy.toInt()}m)" else ""
+            "📍 $model$batteryText$acc\nOne-time location: https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=17/$lat/$lon\ngeo:$lat,$lon"
+        } else if (!bgGranted) {
+            "📍 $model$batteryText — Location blocked in background. Set Ward's Location permission to \"Allow all the time\" in Android Settings."
+        } else {
+            "📍 $model$batteryText — Could not obtain a GPS/network location fix right now."
+        }
+        sendText(chat, reply, silent = replySilent)
+    }
+
+    private suspend fun readOneTimeLocation(fine: Boolean): android.location.Location? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            val manager = context.getSystemService(android.location.LocationManager::class.java)
+                ?: return@withContext null
+            val allProviders = buildList {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    add(android.location.LocationManager.FUSED_PROVIDER)
+                }
+                if (fine) add(android.location.LocationManager.GPS_PROVIDER)
+                add(android.location.LocationManager.NETWORK_PROVIDER)
+                add(android.location.LocationManager.PASSIVE_PROVIDER)
+            }
+            val last = allProviders.mapNotNull {
+                runCatching { manager.getLastKnownLocation(it) }.getOrNull()
+            }.maxByOrNull { it.time }
+            if (last != null && System.currentTimeMillis() - last.time < 2 * 60_000L) {
+                return@withContext last
+            }
+            // Android 11+ (API 30+): getCurrentLocation with FUSED_PROVIDER (API 31+) or NETWORK/GPS
+            // locks quickly indoors using Wi-Fi + cell + GPS.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val activeProviders = buildList {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                        runCatching { manager.hasProvider(android.location.LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+                    ) {
+                        add(android.location.LocationManager.FUSED_PROVIDER)
+                    }
+                    if (runCatching { manager.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                        add(android.location.LocationManager.NETWORK_PROVIDER)
+                    }
+                    if (fine && runCatching { manager.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                        add(android.location.LocationManager.GPS_PROVIDER)
+                    }
+                }
+                for (provider in activeProviders) {
+                    val got = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                        kotlinx.coroutines.suspendCancellableCoroutine<android.location.Location?> { cont ->
+                            val cancel = android.os.CancellationSignal()
+                            cont.invokeOnCancellation { cancel.cancel() }
+                            runCatching {
+                                manager.getCurrentLocation(provider, cancel, context.mainExecutor) { loc ->
+                                    if (cont.isActive) cont.resumeWith(Result.success(loc))
+                                }
+                            }.onFailure {
+                                if (cont.isActive) cont.resumeWith(Result.success(null))
+                            }
+                        }
+                    }
+                    if (got != null) return@withContext got
+                }
+                return@withContext last
+            }
+            val provider = allProviders.firstOrNull {
+                it != android.location.LocationManager.PASSIVE_PROVIDER &&
+                    runCatching { manager.isProviderEnabled(it) }.getOrDefault(false)
+            } ?: return@withContext last
+            val fresh = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                kotlinx.coroutines.suspendCancellableCoroutine<android.location.Location?> { cont ->
+                    val listener = object : android.location.LocationListener {
+                        override fun onLocationChanged(location: android.location.Location) {
+                            manager.removeUpdates(this)
+                            if (cont.isActive) cont.resumeWith(Result.success(location))
+                        }
+                        override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {}
+                    }
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        manager.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper())
+                    }.onFailure {
+                        manager.removeUpdates(listener)
+                        if (cont.isActive) cont.resumeWith(Result.success(last))
+                    }
+                    cont.invokeOnCancellation { manager.removeUpdates(listener) }
+                }
+            }
+            fresh ?: last
+        }
     suspend fun findRef(chatId: Long, ref: String) = dao.findByRef(chatId, ref)
 
     suspend fun setPinned(chat: ChatEntity, pinned: Boolean) {
@@ -479,6 +627,19 @@ class WardCore private constructor(val context: Context) {
         // list and the request banner forever; clear it.
         if (!chat.open || (chat.isRequest && request == null)) {
             chat = chat.copy(open = true, isRequest = if (request == null) false else chat.isRequest)
+            dao.updateChat(chat)
+        }
+        return chat
+    }
+
+    suspend fun openSavedMessages(accountId: Long): ChatEntity? {
+        val acc = dao.account(accountId) ?: return null
+        val existed = dao.chat(accountId, acc.jid) != null
+        var chat = openChatWith(accountId, acc.jid, "chat")
+        val wantName = if (chat.name.isBlank() || chat.name == acc.jid) "Saved Messages" else chat.name
+        val wantPinned = if (!existed) true else chat.pinned
+        if (chat.name != wantName || chat.pinned != wantPinned || chat.archived) {
+            chat = chat.copy(name = wantName, pinned = wantPinned, archived = false)
             dao.updateChat(chat)
         }
         return chat
@@ -797,6 +958,16 @@ class WardCore private constructor(val context: Context) {
         val updated = msg.copy(body = text, edited = true)
         dao.updateMessage(updated)
         sessions[chat.accountId]?.sendEdit(chat, msg, text)
+    }
+
+    suspend fun toggleTask(chat: ChatEntity, msg: MessageEntity, taskIndex: Int) {
+        if (msg.retracted != 0) return
+        val newBody = org.ward.android.ui.toggleTaskInMarkdown(msg.body, taskIndex) ?: return
+        if (msg.direction == 1) {
+            edit(chat, msg, newBody)
+        } else {
+            dao.updateMessage(msg.copy(body = newBody))
+        }
     }
 
     suspend fun retract(chat: ChatEntity, msg: MessageEntity, forEveryone: Boolean) {

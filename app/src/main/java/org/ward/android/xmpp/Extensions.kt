@@ -10,6 +10,7 @@ import org.jivesoftware.smack.util.XmlStringBuilder
 
 object Ns {
     const val MARKDOWN = "urn:xmpp:ward:markdown:0"
+    const val SILENT = "urn:ward:silent:0"
     const val REACTIONS = "urn:xmpp:reactions:0"
     const val REPLY = "urn:xmpp:reply:0"
     const val FALLBACK = "urn:xmpp:fallback:0"
@@ -61,7 +62,7 @@ fun Message.ext(name: String, ns: String): StandardExtensionElement? =
 
 fun initExtensionProviders() {
     val namespaces = listOf(
-        Ns.MARKDOWN to "markdown", Ns.REACTIONS to "reactions", Ns.REPLY to "reply",
+        Ns.MARKDOWN to "markdown", Ns.SILENT to "silent", Ns.REACTIONS to "reactions", Ns.REPLY to "reply",
         Ns.FALLBACK to "fallback", Ns.CORRECT to "replace", Ns.RETRACT to "retract",
         Ns.RETRACT_0 to "retract", Ns.FASTEN to "apply-to", Ns.MODERATE to "moderate",
         Ns.SFS to "file-sharing", Ns.FILE to "file", Ns.THUMBS to "thumbnail", Ns.HASHES to "hash",
@@ -322,6 +323,8 @@ fun bodyWithoutAttachmentUrls(body: String, attachments: List<ParsedAttachments>
 // Overloads for Smack's builder API, so outgoing stanzas can be assembled fluently.
 fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addMarkdown() =
     addExtension(RawExtension("markdown", Ns.MARKDOWN, "<markdown xmlns='${Ns.MARKDOWN}'/>"))
+fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addSilent() =
+    addExtension(RawExtension("silent", Ns.SILENT, "<silent xmlns='${Ns.SILENT}'/>"))
 fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addOriginId(id: String) =
     addExtension(RawExtension("origin-id", Ns.SID, "<origin-id xmlns='${Ns.SID}' id='${esc(id)}'/>"))
 fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addMarkable() =
