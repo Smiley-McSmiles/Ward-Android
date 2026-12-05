@@ -638,8 +638,9 @@ class WardCore private constructor(val context: Context) {
         var chat = openChatWith(accountId, acc.jid, "chat")
         val wantName = if (chat.name.isBlank() || chat.name == acc.jid) "Saved Messages" else chat.name
         val wantPinned = if (!existed) true else chat.pinned
-        if (chat.name != wantName || chat.pinned != wantPinned || chat.archived) {
-            chat = chat.copy(name = wantName, pinned = wantPinned, archived = false)
+        dao.deleteRequest(accountId, acc.jid)
+        if (chat.name != wantName || chat.pinned != wantPinned || chat.archived || chat.isRequest) {
+            chat = chat.copy(name = wantName, pinned = wantPinned, archived = false, isRequest = false)
             dao.updateChat(chat)
         }
         return chat

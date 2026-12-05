@@ -1097,8 +1097,16 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 return@launch
             }
             if (body.isBlank() && attachments.isEmpty()) return@launch
+            val isSelfChat = jid.equals(account.jid, ignoreCase = true)
             val contact = core.dao.contact(account.id, jid)
-            if (contact == null && !outgoing) {
+            if (isSelfChat) {
+                // Own JID (Saved Messages / Note to Self) is never a stranger; heal any stale request flag.
+                val existingChat = core.dao.chat(account.id, jid)
+                if (existingChat != null && existingChat.isRequest) {
+                    core.dao.updateChat(existingChat.copy(isRequest = false, open = true))
+                }
+                core.dao.deleteRequest(account.id, jid)
+            } else if (contact == null && !outgoing) {
                 when (core.settings.string("privacy.strangers", "requests")) {
                     "block" -> return@launch
                     "requests" -> {
