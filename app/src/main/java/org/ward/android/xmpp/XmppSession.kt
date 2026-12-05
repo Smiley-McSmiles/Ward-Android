@@ -1254,18 +1254,20 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private suspend fun saveUnreadablePq(msg: Message, direction: Int? = null) {
         if (msg.type == Message.Type.headline || msg.type == Message.Type.error) return
         val from = msg.from?.asEntityBareJidIfPossible()?.toString() ?: return
-        val peer = if (direction == 1 || from == account.jid) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
+        val isOut = direction == 1 || from == account.jid
+        val peer = if (isOut) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
         if (peer == account.jid) return
         val chat = core.ensureChat(account.id, peer, "chat")
         val ref = msg.stanzaId ?: msg.ext("origin-id", Ns.SID)?.getAttributeValue("id")
         if (!ref.isNullOrBlank() && core.dao.findByRef(chat.id, ref) != null) return
         val id = msg.stanzaId ?: JidUtil.randomId()
         val e = MessageEntity(chatId = chat.id, stanzaId = id, originId = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id") ?: "",
-            sender = from, senderJid = from, senderName = (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
-            direction = 0, timestamp = System.currentTimeMillis(), kind = "system", encryption = "pq",
+            sender = from, senderJid = from,
+            senderName = if (isOut) account.displayName else (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
+            direction = if (isOut) 1 else 0, timestamp = System.currentTimeMillis(), kind = "system", encryption = "pq",
             body = "Could not decrypt this Ward PQ message.")
         val lid = core.dao.insertMessage(e)
-        if (lid >= 0) core.touchChat(chat, e.copy(id = lid), outgoing = false)
+        if (lid >= 0) core.touchChat(chat, e.copy(id = lid), outgoing = isOut, notify = !isOut)
     }
 
     private suspend fun processOmemo2(msg: Message, direction: Int?, raw: String) {
@@ -1288,17 +1290,19 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
 
     private suspend fun saveUnreadableOmemo2(msg: Message, direction: Int? = null) {
         val from = msg.from?.asEntityBareJidIfPossible()?.toString() ?: return
+        val isOut = direction == 1 || from == account.jid
         // What our other device sent belongs in the chat with its recipient.
-        val peer = if (direction == 1 || from == account.jid) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
+        val peer = if (isOut) msg.to?.asEntityBareJidIfPossible()?.toString() ?: return else from
         if (peer == account.jid) return
         val chat = core.ensureChat(account.id, peer, "chat")
         val id = msg.stanzaId ?: JidUtil.randomId()
         val e = MessageEntity(chatId = chat.id, stanzaId = id, originId = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id") ?: "",
-            sender = from, senderJid = from, senderName = (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
-            direction = 0, timestamp = System.currentTimeMillis(), kind = "system", encryption = "omemo2",
+            sender = from, senderJid = from,
+            senderName = if (isOut) account.displayName else (core.dao.contact(account.id, from)?.name ?: JidUtil.nick(from)),
+            direction = if (isOut) 1 else 0, timestamp = System.currentTimeMillis(), kind = "system", encryption = "omemo2",
             body = "Could not decrypt this OMEMO 2 message. The encrypted session or identity did not match. Check the XML console for the specific error.")
         val lid = core.dao.insertMessage(e)
-        if (lid >= 0) core.touchChat(chat, e.copy(id = lid), outgoing = false)
+        if (lid >= 0) core.touchChat(chat, e.copy(id = lid), outgoing = isOut, notify = !isOut)
     }
 
 
