@@ -2654,19 +2654,44 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     fun refreshOmemoDevices(jid: String) {
-        val bare = runCatching { JidCreate.entityBareFrom(jid) }.getOrNull() ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { refreshAllDevices(jid) }
+        }
+    }
+
+    /**
+     * Force a live PEP fetch from the server for Legacy OMEMO, OMEMO 2, and Ward PQ,
+     * sync the local device table, and return a short status summary for the UI.
+     */
+    suspend fun refreshAllDevices(jid: String): String = withContext(Dispatchers.IO) {
+        val bare = runCatching { JidCreate.entityBareFrom(jid) }.getOrNull()
+            ?: return@withContext "Invalid address: $jid"
         val o2 = omemo2
         o2?.invalidateDeviceCache(jid)
-        scope.launch(Dispatchers.IO) {
-            // Ask the server for both generations instead of trusting the local cache.
-            runCatching { omemo?.requestDeviceListUpdateFor(bare) }
-            runCatching { omemo?.getDevicesOf(bare) }
-            if (o2 != null) {
-                runCatching { o2.ensureOwnDeviceListed() }
-                runCatching { o2.loadDeviceInfo(jid) }
-            }
-            loadDevices(jid)
+        // 1. Legacy OMEMO
+        runCatching { omemo?.requestDeviceListUpdateFor(bare) }
+        runCatching { omemo?.getDevicesOf(bare) }
+        // 2. OMEMO 2
+        if (o2 != null) {
+            if (jid == account.jid) runCatching { o2.ensureOwnDeviceListed() }
+            runCatching { o2.loadDeviceInfo(jid) }
         }
+        // 3. Ward PQ
+        val pqSvc = pq
+        if (pqSvc != null) {
+            runCatching { pqSvc.fetchDevices(jid, refresh = true) }
+        }
+        loadDevices(jid)
+        val all = core.dao.devicesOnce(account.id, jid)
+        val pqN = all.count { it.protocol == "pq" }
+        val o2N = all.count { it.protocol == "omemo2" }
+        val legN = all.count { it.protocol != "pq" && it.protocol != "omemo2" }
+        val parts = buildList {
+            if (pqN > 0) add("$pqN Ward PQ")
+            if (o2N > 0) add("$o2N OMEMO 2")
+            if (legN > 0) add("$legN legacy")
+        }
+        if (parts.isEmpty()) "Refreshed: no published devices found" else "Refreshed: ${parts.joinToString(", ")}"
     }
 
     fun trustDevice(jid: String, deviceId: Long, fingerprint: String, trusted: Boolean, protocol: String = "omemo") {

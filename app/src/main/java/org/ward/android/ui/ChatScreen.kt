@@ -786,7 +786,7 @@ fun ChatScreen(vm: AppViewModel) {
     if (details) ChatDetailsSheet(vm, c, contact, onDismiss = { details = false }, onMembers = { details = false; members = true },
         onDevices = { details = false; devices = true })
     if (members) MembersSheet(vm, c, onDismiss = { members = false })
-    if (devices) DevicesSheet(vm, c.accountId, c.jid, own = false, onDismiss = { devices = false })
+    if (devices) DevicesSheet(vm, c.accountId, c.jid, own = c.jid == accounts.firstOrNull { it.id == c.accountId }?.jid, onDismiss = { devices = false })
     if (composerEmoji) {
         EmojiPickerDialog(vm, title = "Insert emoji", onDismiss = { composerEmoji = false }) { emoji ->
             text += emoji
@@ -2280,7 +2280,7 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
     var notify by remember(chat.id) { mutableStateOf(chat.notify) }
     var encryption by remember(chat.id) { mutableStateOf(if (chat.encryption == "omemo") "default" else chat.encryption) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 28.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Avatar(chat.displayName, 72, photo = if (chat.isGroup) chat.avatar else contact?.avatar ?: chat.avatar,
                     show = if (chat.isGroup) null else contact?.presence)
@@ -2313,11 +2313,20 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
                     leadingContent = { Icon(Icons.Filled.Key, null) }, trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
                     modifier = Modifier.clickable { onDevices() })
             }
+            val acc = accounts.firstOrNull { it.id == chat.accountId }
             val legacyEnabled = vm.settings.bool("encryption.legacy_omemo")
+            val defaultResolved = vm.core.effectiveEncryption(chat.copy(encryption = "default"), acc)
+            val defaultChipLabel = when {
+                chat.isGroup -> "Default (OMEMO)"
+                defaultResolved == "pq" -> "Default (Ward PQ)"
+                defaultResolved == "off" -> "Default (Off)"
+                defaultResolved == "pgp" -> "Default (OpenPGP)"
+                else -> "Default (OMEMO)"
+            }
             val choices = if (chat.isGroup) {
                 listOf("default" to "Default (OMEMO)", "off" to "Off")
             } else {
-                listOf("default" to "Default", "pq" to "Ward PQ", "omemo2" to "OMEMO 2", "off" to "Off") +
+                listOf("default" to defaultChipLabel, "pq" to "Ward PQ", "omemo2" to "OMEMO 2", "off" to "Off") +
                     if (vm.settings.bool("pgp.enabled")) listOf("pgp" to "OpenPGP") else emptyList()
             }
             Text("Encryption", style = MaterialTheme.typography.labelLarge)
@@ -2326,19 +2335,47 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
                     FilterChip(selected = encryption == v, onClick = { encryption = v; vm.setEncryption(chat, v) }, label = { Text(l) })
                 }
             }
-            if (chat.isGroup) {
-                Text("Default (OMEMO) uses legacy OMEMO for groups. OMEMO 2 group encryption is not implemented yet.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (!legacyEnabled && encryption != "off") {
-                    Text("OMEMO (legacy) is turned off in Settings → Encryption. Choose Off or enable it.",
+            when {
+                chat.isGroup -> {
+                    Text("Default (OMEMO) uses legacy OMEMO for groups. OMEMO 2 group encryption is not implemented yet.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!legacyEnabled && encryption != "off") {
+                        Text("OMEMO (legacy) is turned off in Settings → Encryption. Choose Off or enable it.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                encryption == "off" -> {
+                    Text("Messages in this chat are sent unencrypted.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                encryption == "pq" -> {
+                    Text("Always uses Ward PQ (PQXDH + SPQR post-quantum encryption) for this chat.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                encryption == "omemo2" -> {
+                    Text("Uses OMEMO 2 (XEP-0384) for this chat. Requires OMEMO 2 support on the other device.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                encryption == "pgp" -> {
+                    Text("Uses OpenPGP (XEP-0374) for this chat.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                defaultResolved == "pq" -> {
+                    Text("Default automatically uses Ward PQ (post-quantum) here because Ward devices were detected, falling back to OMEMO if unavailable.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                defaultResolved == "off" -> {
+                    Text("Default encryption is turned off in Settings → Encryption.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                !legacyEnabled -> {
+                    Text("Default falls back to legacy OMEMO here, which is turned off in Settings → Encryption. Choose Ward PQ, OMEMO 2, or Off, or enable legacy OMEMO.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
-            } else if (!legacyEnabled && encryption == "default") {
-                Text("Default (OMEMO) needs legacy OMEMO. Choose OMEMO 2 or Off, or enable legacy OMEMO in Settings → Encryption.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            } else {
-                Text("Default uses OMEMO (legacy) for compatibility. Choose OMEMO 2 for contacts that support it.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> {
+                    Text("Default automatically uses Ward PQ when Ward is detected, and otherwise uses OMEMO (legacy) for compatibility with Conversations, Gajim, and Dino.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             Spacer(Modifier.height(12.dp))
             HorizontalDivider()

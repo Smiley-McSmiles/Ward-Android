@@ -350,6 +350,7 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     val scope = rememberCoroutineScope()
     var repairing by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
+    var devicesAccount by remember { mutableStateOf<AccountEntity?>(null) }
     val title = SettingsSchema.pages.firstOrNull { it.first == key }?.second ?: key
 
     Scaffold(
@@ -404,18 +405,30 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                     }
                 }
                 "encryption" -> {
-                    item { SettingsSectionLabel("Devices and keys") }
+                    item {
+                        SettingsSectionLabel("Your devices", "Tap an account to view fingerprints, verify devices, or back up keys")
+                    }
                     item {
                         SettingsGroup {
-                            ActionRow(Icons.Filled.Devices, "Your devices",
-                                "Fingerprints, verification and backups for each account",
-                                iconColor = WardIconColors.teal) {
-                                val id = accounts.firstOrNull()?.id
-                                if (id == null) onAddAccount()
-                                else if (accounts.size == 1) onNavigate("account:$id")
-                                else onNavigate("accounts")
+                            if (accounts.isEmpty()) {
+                                ActionRow(Icons.Filled.Devices, "Add an account",
+                                    "Sign in to manage devices and encryption keys",
+                                    iconColor = WardIconColors.teal) { onAddAccount() }
+                            } else {
+                                accounts.forEachIndexed { idx, acc ->
+                                    if (idx > 0) SettingsDivider()
+                                    ActionRow(Icons.Filled.Devices, acc.displayName,
+                                        acc.jid,
+                                        iconColor = WardIconColors.teal) {
+                                        devicesAccount = acc
+                                    }
+                                }
                             }
-                            SettingsDivider()
+                        }
+                    }
+                    item { SettingsSectionLabel("Maintenance") }
+                    item {
+                        SettingsGroup {
                             ActionRow(Icons.Filled.Build, if (repairing) "Repairing OMEMO 2…" else "Repair OMEMO 2",
                                 "Rebuild this device’s OMEMO 2 keys and publish a fresh bundle",
                                 iconColor = WardIconColors.orange, enabled = !repairing) {
@@ -489,6 +502,10 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
             }
         }
     }
+    val devAcc = devicesAccount
+    if (devAcc != null) {
+        DevicesSheet(vm, devAcc.id, devAcc.jid, own = true) { devicesAccount = null }
+    }
 }
 
 @Composable
@@ -497,7 +514,7 @@ fun PageIntro(key: String) {
         "calls" -> Triple(Icons.Filled.Call, "Audio and video calls",
             "Calls use Jingle signalling with WebRTC media. Relay servers can be discovered from your server or entered manually.")
         "encryption" -> Triple(Icons.Filled.Security, "Private by default",
-            "OMEMO is the default. Legacy OMEMO keeps compatibility with other XMPP apps; OMEMO 2 can be selected per chat.")
+            "Ward PQ (post-quantum) is preferred when supported, falling back to OMEMO for other XMPP clients.")
         "privacy" -> Triple(Icons.Filled.VisibilityOff, "Control what leaves this device",
             "Strip metadata from photos and decide how Ward handles messages from people you have not added.")
         "notifications" -> Triple(Icons.Filled.Notifications, "Stay reachable, not interrupted",

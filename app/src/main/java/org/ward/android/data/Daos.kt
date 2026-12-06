@@ -32,6 +32,7 @@ interface WardDao {
     @Update suspend fun updateChat(c: ChatEntity)
     @Query("DELETE FROM chats WHERE id=:id") suspend fun deleteChat(id: Long)
     @Query("UPDATE chats SET draft=:draft WHERE id=:id") suspend fun setDraft(id: Long, draft: String)
+    @Query("UPDATE chats SET encryption=:encryption WHERE id=:id") suspend fun setChatEncryption(id: Long, encryption: String)
 
     @Query("SELECT * FROM messages WHERE chatId=:chatId ORDER BY timestamp ASC, id ASC") fun messages(chatId: Long): Flow<List<MessageEntity>>
     @Query("SELECT * FROM messages WHERE chatId=:chatId ORDER BY timestamp DESC, id DESC LIMIT :limit") suspend fun messagesNow(chatId: Long, limit: Int = 500): List<MessageEntity>

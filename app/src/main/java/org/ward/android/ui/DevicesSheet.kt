@@ -2,29 +2,42 @@ package org.ward.android.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,6 +61,7 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var cleanConfirm by remember { mutableStateOf(false) }
+    var showBackup by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -108,27 +122,51 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
         }
     }
 
+    val pqDevices = remember(devices) {
+        devices.filter { it.protocol == "pq" }.sortedByDescending { it.thisDevice }
+    }
+    val omemo2Devices = remember(devices) {
+        devices.filter { it.protocol == "omemo2" }.sortedByDescending { it.thisDevice }
+    }
+    val legacyDevices = remember(devices) {
+        devices.filter { it.protocol != "pq" && it.protocol != "omemo2" }.sortedByDescending { it.thisDevice }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.background,
         dragHandle = { BottomSheetDefaults.DragHandle() }
     ) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 30.dp)) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 32.dp)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Column(Modifier.weight(1f)) {
-                    Text(if (own) "Your devices and encryption keys" else "Devices and keys",
-                        style = MaterialTheme.typography.titleLarge)
-                    Text("Fingerprints use the same format as Conversations, Gajim and Ward.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp))
+                    Text(
+                        if (own) "Your devices" else "Encryption keys",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        jid,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 1.dp)
+                    )
                 }
                 IconButton(enabled = !busy, onClick = {
                     busy = true
+                    message = "Refreshing device lists from server…"
                     scope.launch {
                         try {
-                            vm.core.session(accountId)?.refreshOmemoDevices(jid)
-                            vm.loadDevices(accountId, jid)
+                            val s = vm.core.session(accountId)
+                            message = if (s == null) {
+                                "Account is not connected"
+                            } else {
+                                runCatching { s.refreshAllDevices(jid) }
+                                    .getOrElse { "Refresh failed: ${it.message ?: "unknown error"}" }
+                            }
                         } finally {
                             busy = false
                         }
@@ -136,90 +174,118 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                 }) { Icon(Icons.Filled.Refresh, "Refresh device list") }
             }
 
-            SettingsSectionLabel("Devices")
-            SettingsGroup {
-                if (devices.isEmpty()) {
+            if (busy) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp))
+            }
+            if (message.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.inverseSurface,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Info, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.inversePrimary)
+                        Spacer(Modifier.width(10.dp))
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.inverseOnSurface)
+                    }
+                }
+            }
+
+            if (devices.isEmpty()) {
+                SettingsSectionLabel("Devices")
+                SettingsGroup {
                     PanelListItem(
                         headlineContent = { Text("No published devices", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("This address has not published an OMEMO device list yet.") },
+                        supportingContent = { Text("No encryption keys have been published for this address yet.") },
                         leadingContent = { Icon(Icons.Filled.Devices, null) }
                     )
-                } else {
-                    devices.forEachIndexed { index, device ->
-                        if (index > 0) SettingsDivider()
-                        DeviceRow(vm, accountId, jid, device, onForget = { forget = device }, onRemove = { remove = device })
+                }
+            } else {
+                if (pqDevices.isNotEmpty()) {
+                    SettingsSectionLabel("Ward PQ (Post-Quantum)", "PQXDH + SPQR encrypted devices")
+                    SettingsGroup {
+                        pqDevices.forEachIndexed { index, device ->
+                            if (index > 0) SettingsDivider()
+                            DeviceRow(vm, accountId, jid, device, onForget = { forget = device }, onRemove = { remove = device })
+                        }
+                    }
+                }
+                if (omemo2Devices.isNotEmpty()) {
+                    SettingsSectionLabel("OMEMO 2", "Modern OMEMO devices")
+                    SettingsGroup {
+                        omemo2Devices.forEachIndexed { index, device ->
+                            if (index > 0) SettingsDivider()
+                            DeviceRow(vm, accountId, jid, device, onForget = { forget = device }, onRemove = { remove = device })
+                        }
+                    }
+                }
+                if (legacyDevices.isNotEmpty()) {
+                    SettingsSectionLabel("Legacy OMEMO", "Compatible with Conversations, Gajim, Monal and Dino")
+                    SettingsGroup {
+                        legacyDevices.forEachIndexed { index, device ->
+                            if (index > 0) SettingsDivider()
+                            DeviceRow(vm, accountId, jid, device, onForget = { forget = device }, onRemove = { remove = device })
+                        }
                     }
                 }
             }
 
             if (own && account != null) {
-                SettingsSectionLabel("Backup",
-                    "Passphrase-protected files compatible with Ward for GTK. Android-to-Android restores also keep sessions.")
+                SettingsSectionLabel("Manage")
                 SettingsGroup {
                     PanelListItem(
-                        headlineContent = { Text("Export this device…", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("OMEMO identity, pre-keys and sessions") },
-                        leadingContent = { Icon(Icons.Filled.Download, null) },
-                        modifier = Modifier.clickable { dialogKind = "export-device"; passphrase = "" })
-                    SettingsDivider()
-                    PanelListItem(
-                        headlineContent = { Text("Import a device…", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("Restore a device backup; use one copy at a time") },
-                        leadingContent = { Icon(Icons.Filled.Upload, null) },
-                        modifier = Modifier.clickable {
-                            pendingImportTrust = false
-                            AppLockStore.beginExternalActivity()
-                            importFile.launch(arrayOf("application/octet-stream", "*/*"))
-                        })
-                    SettingsDivider()
-                    PanelListItem(
-                        headlineContent = { Text("Export trust decisions…", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("Verified and distrusted keys for all accounts") },
-                        leadingContent = { Icon(Icons.Filled.Download, null) },
-                        modifier = Modifier.clickable { dialogKind = "export-trust"; passphrase = "" })
-                    SettingsDivider()
-                    PanelListItem(
-                        headlineContent = { Text("Import trust decisions…", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("Restore verification choices") },
-                        leadingContent = { Icon(Icons.Filled.Upload, null) },
-                        modifier = Modifier.clickable {
-                            pendingImportTrust = true
-                            AppLockStore.beginExternalActivity()
-                            importFile.launch(arrayOf("application/octet-stream", "*/*"))
-                        })
-                }
-
-                SettingsSectionLabel("Maintenance",
-                    "Cleanup reads the published device lists from the server before removing anything.")
-                SettingsGroup {
-                    PanelListItem(
-                        headlineContent = { Text("Clean up old keys and devices…", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("Remove orphaned bundles and local keys, then republish this device") },
+                        headlineContent = { Text("Clean up old keys & devices", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text("Remove stale local keys and republish this device") },
                         leadingContent = { Icon(Icons.Filled.DeleteSweep, null) },
-                        modifier = Modifier.clickable(enabled = !busy) { cleanConfirm = true })
-                    if (busy) {
+                        modifier = Modifier.clickable(enabled = !busy) { cleanConfirm = true }
+                    )
+                    SettingsDivider()
+                    PanelListItem(
+                        headlineContent = { Text("Backup & restore keys", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text("Passphrase-protected files compatible with Ward GTK") },
+                        leadingContent = { Icon(Icons.Filled.Download, null) },
+                        trailingContent = {
+                            Icon(if (showBackup) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null)
+                        },
+                        modifier = Modifier.clickable { showBackup = !showBackup }
+                    )
+                    if (showBackup) {
                         SettingsDivider()
-                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Spacer(Modifier.height(8.dp))
-                            Text("Comparing local keys with the server…", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    if (message.isNotBlank()) {
+                        PanelListItem(
+                            headlineContent = { Text("Export this device…", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = { Text("OMEMO identity, pre-keys and sessions") },
+                            leadingContent = { Icon(Icons.Filled.Download, null, Modifier.size(20.dp)) },
+                            modifier = Modifier.clickable { dialogKind = "export-device"; passphrase = "" }
+                        )
                         SettingsDivider()
-                        Surface(shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.inverseSurface,
-                            modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                            Row(Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.Info, null, Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.inversePrimary)
-                                Spacer(Modifier.width(10.dp))
-                                Text(message, style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.inverseOnSurface)
+                        PanelListItem(
+                            headlineContent = { Text("Import a device…", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = { Text("Restore a device backup (use one copy at a time)") },
+                            leadingContent = { Icon(Icons.Filled.Upload, null, Modifier.size(20.dp)) },
+                            modifier = Modifier.clickable {
+                                pendingImportTrust = false
+                                AppLockStore.beginExternalActivity()
+                                importFile.launch(arrayOf("application/octet-stream", "*/*"))
                             }
-                        }
+                        )
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("Export trust decisions…", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = { Text("Verified and distrusted keys for all accounts") },
+                            leadingContent = { Icon(Icons.Filled.Download, null, Modifier.size(20.dp)) },
+                            modifier = Modifier.clickable { dialogKind = "export-trust"; passphrase = "" }
+                        )
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("Import trust decisions…", style = MaterialTheme.typography.bodyLarge) },
+                            supportingContent = { Text("Restore verification choices") },
+                            leadingContent = { Icon(Icons.Filled.Upload, null, Modifier.size(20.dp)) },
+                            modifier = Modifier.clickable {
+                                pendingImportTrust = true
+                                AppLockStore.beginExternalActivity()
+                                importFile.launch(arrayOf("application/octet-stream", "*/*"))
+                            }
+                        )
                     }
                 }
             }
@@ -227,13 +293,14 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
     }
 
     if (cleanConfirm) {
-        AlertDialog(onDismissRequest = { cleanConfirm = false },
+        AlertDialog(
+            onDismissRequest = { cleanConfirm = false },
             title = { Text("Clean up old keys and devices?") },
-            text = { Text("Ward reads the published device lists from the server first. Legacy OMEMO is republished " +
-                "with only this phone, while OMEMO 2 keeps other phones that are still published and removes " +
-                "orphaned bundles plus local keys for devices that are gone. To take a published OMEMO 2 " +
-                "device off the list, use Remove on that device. Old installs will stop receiving new " +
-                "messages; contacts may need to reopen the chat so they fetch the new list.") },
+            text = {
+                Text("Ward reads the published device lists from the server first. Legacy OMEMO is republished " +
+                    "with only this phone, while OMEMO 2 keeps other active devices and removes orphaned bundles " +
+                    "plus local keys for devices that are gone.")
+            },
             confirmButton = {
                 TextButton(enabled = !busy, onClick = {
                     cleanConfirm = false
@@ -249,33 +316,44 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                     }
                 }) { Text("Clean up") }
             },
-            dismissButton = { TextButton(onClick = { cleanConfirm = false }) { Text("Cancel") } })
+            dismissButton = { TextButton(onClick = { cleanConfirm = false }) { Text("Cancel") } }
+        )
     }
     if (forget != null) {
         val d = forget!!
-        AlertDialog(onDismissRequest = { forget = null }, title = { Text("Forget device ${d.deviceId}?") },
-            text = { Text("This removes the stored identity, trust and encrypted session for this device. It does not affect the device itself; it will be added again if it sends a new key exchange.") },
-            confirmButton = { TextButton(onClick = {
-                vm.forgetDevice(accountId, jid, d.deviceId, d.protocol); forget = null
-            }) { Text("Forget") } },
-            dismissButton = { TextButton(onClick = { forget = null }) { Text("Cancel") } })
+        AlertDialog(
+            onDismissRequest = { forget = null },
+            title = { Text("Forget device ${d.deviceId}?") },
+            text = { Text("Removes the stored identity, trust, and encrypted session for this device. It will be added again if it sends a new key exchange.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.forgetDevice(accountId, jid, d.deviceId, d.protocol); forget = null
+                }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { forget = null }) { Text("Cancel") } }
+        )
     }
     if (remove != null) {
         val d = remove!!
-        AlertDialog(onDismissRequest = { remove = null }, title = { Text("Remove device ${d.deviceId}?") },
+        AlertDialog(
+            onDismissRequest = { remove = null },
+            title = { Text("Remove device ${d.deviceId}?") },
             text = { Text("It stops getting new messages. If it is still in use, it adds itself again when it goes online.") },
-            confirmButton = { TextButton(enabled = !busy, onClick = {
-                remove = null
-                busy = true
-                message = ""
-                scope.launch {
-                    vm.removeOwnDevice(accountId, d.deviceId, d.protocol) { result ->
-                        busy = false
-                        message = result
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    remove = null
+                    busy = true
+                    message = ""
+                    scope.launch {
+                        vm.removeOwnDevice(accountId, d.deviceId, d.protocol) { result ->
+                            busy = false
+                            message = result
+                        }
                     }
-                }
-            }) { Text("Remove") } },
-            dismissButton = { TextButton(onClick = { remove = null }) { Text("Cancel") } })
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { remove = null }) { Text("Cancel") } }
+        )
     }
 
     val kind = dialogKind
@@ -285,13 +363,17 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
             title = { Text(if (kind.startsWith("export")) "Choose a passphrase" else "Enter the file's passphrase") },
             text = {
                 Column {
-                    Text(if (kind.startsWith("export")) "You will need this passphrase to restore the file."
+                    Text(
+                        if (kind.startsWith("export")) "You will need this passphrase to restore the file."
                         else "Enter the passphrase used when the file was exported.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(passphrase, { passphrase = it }, label = { Text("Passphrase") },
+                    OutlinedTextField(
+                        passphrase, { passphrase = it }, label = { Text("Passphrase") },
                         visualTransformation = PasswordVisualTransformation(), singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
                 }
             },
             confirmButton = {
@@ -332,52 +414,127 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                     }
                 }) { Text(if (kind.startsWith("export")) "Export" else "Import") }
             },
-            dismissButton = { TextButton(onClick = { dialogKind = null; pendingBlob = null }) { Text("Cancel") } })
+            dismissButton = { TextButton(onClick = { dialogKind = null; pendingBlob = null }) { Text("Cancel") } }
+        )
     }
 }
 
 @Composable
-private fun DeviceRow(vm: AppViewModel, accountId: Long, jid: String, d: DeviceEntity,
-                      onForget: () -> Unit, onRemove: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+private fun DeviceRow(
+    vm: AppViewModel,
+    accountId: Long,
+    jid: String,
+    d: DeviceEntity,
+    onForget: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val context = LocalContext.current
+    val formatted = remember(d.fingerprint) { formatFingerprint(d.fingerprint) }
+    val protocolColor = when (d.protocol) {
+        "pq" -> Color(0xFF3584E4)
+        "omemo2" -> Color(0xFF3A944A)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (d.thisDevice) "This device" else "Device ${d.deviceId}",
-                style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            val trustColor = when (d.trust) {
-                "verified", "trusted" -> MaterialTheme.colorScheme.primaryContainer
+            Icon(
+                if (d.thisDevice) Icons.Filled.Smartphone
+                else if (d.protocol == "pq") Icons.Filled.Shield
+                else Icons.Filled.Lock,
+                contentDescription = null,
+                tint = protocolColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (d.thisDevice) "This device (${d.deviceId})"
+                    else if (d.label.isNotBlank()) "${d.label} (${d.deviceId})"
+                    else "Device ${d.deviceId}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            val trustBg = when (d.trust) {
+                "verified" -> Color(0xFF3A944A).copy(alpha = 0.16f)
+                "trusted" -> MaterialTheme.colorScheme.primaryContainer
                 "distrusted" -> MaterialTheme.colorScheme.errorContainer
                 else -> MaterialTheme.colorScheme.surfaceContainerHighest
             }
-            Surface(shape = CircleShape, color = trustColor) {
-                Text(d.trust.replaceFirstChar { it.uppercase() },
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    color = when (d.trust) {
-                        "distrusted" -> MaterialTheme.colorScheme.onErrorContainer
-                        "verified", "trusted" -> MaterialTheme.colorScheme.onPrimaryContainer
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    })
+            val trustFg = when (d.trust) {
+                "verified" -> Color(0xFF2EC27E)
+                "trusted" -> MaterialTheme.colorScheme.onPrimaryContainer
+                "distrusted" -> MaterialTheme.colorScheme.onErrorContainer
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Surface(shape = CircleShape, color = trustBg) {
+                Text(
+                    d.trust.replaceFirstChar { it.uppercase() },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = trustFg,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
             }
         }
-        if (d.label.isNotBlank()) Text(d.label, style = MaterialTheme.typography.bodySmall)
-        Text(if (d.protocol == "omemo2") "OMEMO 2" else "Legacy OMEMO",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(6.dp))
-        Text(formatFingerprint(d.fingerprint), fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (d.trust != "verified") Button(onClick = {
-                vm.trustDevice(accountId, jid, d.deviceId, d.fingerprint, true, d.protocol)
-            }) { Text("Trust") }
-            if (d.trust != "distrusted") OutlinedButton(onClick = {
-                vm.trustDevice(accountId, jid, d.deviceId, d.fingerprint, false, d.protocol)
-            }) { Text("Distrust") }
-            if (!d.own) OutlinedButton(onClick = onForget) { Text("Forget") }
-            if (d.own && !d.thisDevice && d.protocol == "omemo2") {
-                OutlinedButton(onClick = onRemove,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                    Text("Remove")
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                .clickable {
+                    context.copyText(formatted)
+                    android.widget.Toast.makeText(context, "Fingerprint copied", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                formatted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                Icons.Filled.ContentCopy,
+                contentDescription = "Copy fingerprint",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        if (!d.thisDevice) {
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (d.trust != "verified") {
+                    AssistChip(
+                        onClick = { vm.trustDevice(accountId, jid, d.deviceId, d.fingerprint, true, d.protocol) },
+                        label = { Text("Verify") },
+                        leadingIcon = { Icon(Icons.Filled.VerifiedUser, null, Modifier.size(16.dp)) }
+                    )
+                }
+                if (d.trust != "distrusted") {
+                    AssistChip(
+                        onClick = { vm.trustDevice(accountId, jid, d.deviceId, d.fingerprint, false, d.protocol) },
+                        label = { Text("Distrust") },
+                        leadingIcon = { Icon(Icons.Filled.Block, null, Modifier.size(16.dp)) }
+                    )
+                }
+                if (!d.own) {
+                    AssistChip(
+                        onClick = onForget,
+                        label = { Text("Forget") },
+                        leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, Modifier.size(16.dp)) }
+                    )
+                } else if (d.protocol == "omemo2") {
+                    AssistChip(
+                        onClick = onRemove,
+                        label = { Text("Remove", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(Icons.Filled.DeleteOutline, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
+                        }
+                    )
                 }
             }
         }

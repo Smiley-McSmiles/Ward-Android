@@ -73,14 +73,17 @@ class PqService(
     private val rng = SecureRandom()
     private val file = File(File(File(core.context.filesDir, "pq"), account.id.toString()), "state.json")
     private var disk: Disk = loadOrCreate()
+    private val peerDeviceLists = java.util.concurrent.ConcurrentHashMap<String, List<Long>>().apply {
+        putAll(disk.deviceLists)
+    }
     private var published = false
     private val watched = HashSet<String>()
 
     val deviceId: Long
-        get() = disk.identity!!.deviceId
+        get() = disk.identity?.deviceId ?: 0L
 
     val fingerprint: String
-        get() = disk.identity!!.fingerprint
+        get() = disk.identity?.fingerprint ?: ""
 
     private fun loadOrCreate(): Disk {
         file.parentFile?.mkdirs()
@@ -102,9 +105,9 @@ class PqService(
         }
     }
 
-    fun hasPeerDevices(jid: String): Boolean = synchronized(lock) {
-        val devs = disk.deviceLists[jid] ?: return false
-        if (jid == account.jid) devs.any { it != deviceId } else devs.isNotEmpty()
+    fun hasPeerDevices(jid: String): Boolean {
+        val devs = peerDeviceLists[jid] ?: return false
+        return if (jid == account.jid) devs.any { it != deviceId } else devs.isNotEmpty()
     }
 
     fun publish(): Boolean = synchronized(lock) {
@@ -123,6 +126,7 @@ class PqService(
             val devXml = buildDeviceListXml(merged, labels)
             publishPepItem(mgr, DEVICES, "current", devXml)
             disk.deviceLists[account.jid] = merged
+            peerDeviceLists[account.jid] = merged
             saveDisk()
         }
         published = true
@@ -143,6 +147,7 @@ class PqService(
                 val parsed = parseDeviceListXml(raw) ?: return@ItemEventListener
                 synchronized(lock) {
                     disk.deviceLists[jid] = parsed.first
+                    peerDeviceLists[jid] = parsed.first
                     disk.deviceLabels[jid] = parsed.second
                     saveDisk()
                     if (jid == account.jid && deviceId !in parsed.first) {
@@ -165,6 +170,7 @@ class PqService(
         synchronized(lock) {
             if (fetched.isNotEmpty() || !disk.deviceLists.containsKey(jid)) {
                 disk.deviceLists[jid] = fetched
+                peerDeviceLists[jid] = fetched
                 saveDisk()
             }
             return disk.deviceLists[jid] ?: emptyList()

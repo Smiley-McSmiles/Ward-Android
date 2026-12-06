@@ -218,7 +218,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (chats.any { it.id == _selectedChat.value }) selectChat(null)
         onDone()
     }
-    fun setEncryption(chat: ChatEntity, value: String) = viewModelScope.launch { core.setEncryption(chat, value) }
+    fun setEncryption(chat: ChatEntity, value: String) = viewModelScope.launch(Dispatchers.IO) {
+        runCatching { core.setEncryption(chat, value) }
+    }
     fun setNotify(chat: ChatEntity, value: String) = viewModelScope.launch { core.setNotify(chat, value) }
     fun clearHistory(chat: ChatEntity) = viewModelScope.launch { core.clearHistory(chat) }
     fun closeChat(chat: ChatEntity) = viewModelScope.launch { core.closeChat(chat); selectChat(null) }
