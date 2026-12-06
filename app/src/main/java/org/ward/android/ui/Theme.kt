@@ -217,81 +217,84 @@ fun WardTheme(settings: SettingsStore, content: @Composable () -> Unit) {
         }
     }
     val textScale = (pinchingPct ?: persistedPct) / 100f
-    CompositionLocalProvider(
-        LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * textScale),
-        LocalAvatarShapeRounded provides (settingsState["appearance.avatar_shape"] == "rounded"),
-        LocalTimeFormat provides (settingsState["appearance.time_format"] ?: "system"),
-        LocalTimeSeconds provides (settingsState["appearance.time_seconds"] == "true")
-    ) {
-        MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes) {
-            // Screens draw on a raw background rather than a Surface. Without this, unstyled Text
-            // falls back to Compose's default black content colour and disappears in dark mode.
-            CompositionLocalProvider(LocalContentColor provides colors.onBackground) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .pointerInput(settings) {
-                            awaitEachGesture {
-                                var prevDist = 0f
-                                var currentPct = latestPersistedPct
-                                var zoomed = false
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Main)
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.size >= 2 && pressed.none { it.isConsumed }) {
-                                        val dist = (pressed[0].position - pressed[1].position).getDistance()
-                                        if (prevDist > 10f && dist > 10f) {
-                                            if (zoomed || abs(dist - prevDist) > 8f) {
-                                                val factor = (dist / prevDist).coerceIn(0.85f, 1.15f)
-                                                currentPct = (currentPct * factor).coerceIn(80f, 180f)
-                                                pinchingPct = currentPct
-                                                zoomBadgePct = currentPct.roundToInt()
-                                                zoomed = true
-                                                pressed.forEach { it.consume() }
-                                                prevDist = dist
-                                            }
-                                        } else {
-                                            prevDist = dist
-                                            if (!zoomed) currentPct = latestPersistedPct
-                                        }
-                                    } else {
-                                        prevDist = 0f
+    // Keep pointerInput OUTSIDE the LocalDensity provider so updating textScale mid-pinch does not
+    // recreate LocalDensity on this node and cancel the active gesture coroutine.
+    Box(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(settings) {
+                awaitEachGesture {
+                    var prevDist = 0f
+                    var currentPct = latestPersistedPct
+                    var zoomed = false
+                    try {
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                val dist = (pressed[0].position - pressed[1].position).getDistance()
+                                if (prevDist > 10f && dist > 10f) {
+                                    if (zoomed || abs(dist - prevDist) > 8f) {
+                                        val factor = (dist / prevDist).coerceIn(0.85f, 1.15f)
+                                        currentPct = (currentPct * factor).coerceIn(80f, 180f)
+                                        pinchingPct = currentPct
+                                        zoomBadgePct = currentPct.roundToInt()
+                                        zoomed = true
+                                        pressed.forEach { it.consume() }
+                                        prevDist = dist
                                     }
-                                } while (pressed.isNotEmpty())
-                                if (zoomed) {
-                                    val finalPct = currentPct.roundToInt().coerceIn(80, 180)
-                                    settings.set("appearance.text_scale", finalPct)
-                                    pinchingPct = null
-                                    zoomBadgePct = finalPct
+                                } else {
+                                    prevDist = dist
+                                    if (!zoomed) currentPct = latestPersistedPct
                                 }
+                            } else {
+                                prevDist = 0f
                             }
+                        } while (pressed.isNotEmpty())
+                    } finally {
+                        if (zoomed) {
+                            val finalPct = currentPct.roundToInt().coerceIn(80, 180)
+                            settings.set("appearance.text_scale", finalPct)
+                            zoomBadgePct = finalPct
                         }
-                ) {
-                    content()
-                    AnimatedVisibility(
-                        visible = zoomBadgePct != null,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .statusBarsPadding()
-                            .padding(top = 12.dp)
-                    ) {
-                        Surface(
-                            color = colors.inverseSurface,
-                            contentColor = colors.inverseOnSurface,
-                            shape = RoundedCornerShape(999.dp),
-                            tonalElevation = 4.dp,
-                            shadowElevation = 4.dp
-                        ) {
-                            Text(
-                                "Text ${zoomBadgePct ?: persistedPct.roundToInt()}%",
-                                style = typography.labelLarge,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                            )
-                        }
+                        pinchingPct = null
                     }
                 }
+            }
+    ) {
+        CompositionLocalProvider(
+            LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * textScale),
+            LocalAvatarShapeRounded provides (settingsState["appearance.avatar_shape"] == "rounded"),
+            LocalTimeFormat provides (settingsState["appearance.time_format"] ?: "system"),
+            LocalTimeSeconds provides (settingsState["appearance.time_seconds"] == "true")
+        ) {
+            MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes) {
+                // Screens draw on a raw background rather than a Surface. Without this, unstyled Text
+                // falls back to Compose's default black content colour and disappears in dark mode.
+                CompositionLocalProvider(LocalContentColor provides colors.onBackground, content = content)
+            }
+        }
+        AnimatedVisibility(
+            visible = zoomBadgePct != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp)
+        ) {
+            Surface(
+                color = colors.inverseSurface,
+                contentColor = colors.inverseOnSurface,
+                shape = RoundedCornerShape(999.dp),
+                tonalElevation = 4.dp,
+                shadowElevation = 4.dp
+            ) {
+                Text(
+                    "Text ${zoomBadgePct ?: persistedPct.roundToInt()}%",
+                    style = typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
             }
         }
     }
