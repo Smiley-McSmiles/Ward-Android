@@ -2457,6 +2457,74 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         return "${account.jid}: OMEMO 2 device ${mgr.deviceId}, published=$published"
     }
 
+    fun repairPq(): String? {
+        if (connection == null) return null
+        val mgr = pq ?: return "${account.jid}: Ward PQ is not initialized; see the XML console"
+        return mgr.repair()
+    }
+
+    fun encryptionDiagnostics(): String = buildString {
+        appendLine("=== ${account.jid} (${if (online) "online" else "offline"}) ===")
+        val pqMgr = pq
+        if (pqMgr != null) {
+            val d = pqMgr.diagnostics()
+            val rotAge = if (d.lastSpkRotation > 0L) {
+                val hrs = ((System.currentTimeMillis() - d.lastSpkRotation) / 3_600_000L).coerceAtLeast(0L)
+                "${hrs}h ago"
+            } else "never"
+            appendLine("Ward PQ:")
+            appendLine("  Device ID: ${d.deviceId} (on PEP: ${if (d.listedOnServer) "yes" else "NO"})")
+            appendLine("  Prekeys: ${d.opkCount} OPKs, ${d.pqopkCount} PQOPKs | SPK rotated: $rotAge")
+            appendLine("  Active sessions: ${d.sessionCount}")
+        } else {
+            appendLine("Ward PQ: not initialized")
+        }
+        val o2Mgr = omemo2
+        if (o2Mgr != null) {
+            val d = o2Mgr.diagnostics()
+            appendLine("OMEMO 2:")
+            appendLine("  Device ID: ${d.deviceId} (on PEP: ${if (d.listedOnServer) "yes" else "NO"})")
+            appendLine("  Prekeys: ${d.preKeyCount} | Active sessions: ${d.sessionCount}" +
+                if (d.badVersionSessions > 0) " (WARNING: ${d.badVersionSessions} stale v3)" else "")
+        } else {
+            appendLine("OMEMO 2: not initialized")
+        }
+        val legacyEnabled = core.settings.bool("encryption.legacy_omemo")
+        val legMgr = omemo
+        if (!legacyEnabled) {
+            appendLine("Legacy OMEMO: disabled in settings")
+        } else if (legMgr != null && omemoReady) {
+            val ownId = runCatching { legMgr.ownDevice.deviceId }.getOrNull()
+            val bare = runCatching { JidCreate.entityBareFrom(account.jid) }.getOrNull()
+            val listed = if (ownId != null && bare != null) {
+                runCatching { legMgr.getDevicesOf(bare).any { it.deviceId == ownId } }.getOrDefault(false)
+            } else false
+            appendLine("Legacy OMEMO:")
+            appendLine("  Device ID: ${ownId ?: "unknown"} (on PEP: ${if (listed) "yes" else "NO"})")
+        } else {
+            appendLine("Legacy OMEMO: not ready")
+        }
+        val recentErrors = core.xml.value
+            .filter { it.accountId == account.id }
+            .filter { e ->
+                val t = e.text
+                t.contains("decrypt failed", ignoreCase = true) ||
+                    t.contains("setup error", ignoreCase = true) ||
+                    t.contains("OMEMO unavailable", ignoreCase = true) ||
+                    t.contains("session with", ignoreCase = true) && t.contains("failed", ignoreCase = true)
+            }
+            .takeLast(8)
+        if (recentErrors.isNotEmpty()) {
+            appendLine("Recent encryption errors (${recentErrors.size}):")
+            for (err in recentErrors) {
+                val firstLine = err.text.lineSequence().firstOrNull()?.take(180) ?: continue
+                appendLine("  • $firstLine")
+            }
+        } else {
+            appendLine("Recent encryption errors: none")
+        }
+    }.trimEnd()
+
     private fun forgetLegacy(jid: String) {
         runCatching {
             val mgr = omemo ?: return

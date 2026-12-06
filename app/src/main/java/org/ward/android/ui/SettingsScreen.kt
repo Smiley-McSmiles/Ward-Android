@@ -349,8 +349,12 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var repairing by remember { mutableStateOf(false) }
+    var repairingPq by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
+    var diagRunning by remember { mutableStateOf(false) }
+    var diagReport by remember { mutableStateOf<String?>(null) }
     var devicesAccount by remember { mutableStateOf<AccountEntity?>(null) }
+    val context = LocalContext.current
     val title = SettingsSchema.pages.firstOrNull { it.first == key }?.second ?: key
 
     Scaffold(
@@ -429,6 +433,17 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                     item { SettingsSectionLabel("Maintenance") }
                     item {
                         SettingsGroup {
+                            ActionRow(Icons.Filled.Shield, if (repairingPq) "Repairing Ward PQ…" else "Repair Ward PQ",
+                                "Rotate prekeys, clear stale PQ sessions and publish a fresh bundle",
+                                iconColor = WardIconColors.blue, enabled = !repairingPq) {
+                                repairingPq = true
+                                vm.repairPq { result ->
+                                    repairingPq = false
+                                    scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
+                                        duration = SnackbarDuration.Long) }
+                                }
+                            }
+                            SettingsDivider()
                             ActionRow(Icons.Filled.Build, if (repairing) "Repairing OMEMO 2…" else "Repair OMEMO 2",
                                 "Rebuild this device’s OMEMO 2 keys and publish a fresh bundle",
                                 iconColor = WardIconColors.orange, enabled = !repairing) {
@@ -437,6 +452,16 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                                     repairing = false
                                     scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
                                         duration = SnackbarDuration.Long) }
+                                }
+                            }
+                            SettingsDivider()
+                            ActionRow(Icons.Filled.BugReport, if (diagRunning) "Running diagnostics…" else "Encryption diagnostics",
+                                "Check PQ, OMEMO 2, and legacy OMEMO health, prekeys, PEP status and recent errors",
+                                iconColor = WardIconColors.teal, enabled = !diagRunning) {
+                                diagRunning = true
+                                vm.encryptionDiagnostics { report ->
+                                    diagRunning = false
+                                    diagReport = report
                                 }
                             }
                             SettingsDivider()
@@ -450,12 +475,18 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                                         duration = SnackbarDuration.Long) }
                                 }
                             }
-                            if (repairing || cleaning) {
+                            if (repairingPq || repairing || cleaning || diagRunning) {
                                 SettingsDivider()
                                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
                                     Spacer(Modifier.height(8.dp))
-                                    Text(if (repairing) "Generating and publishing OMEMO 2 keys…" else "Comparing local keys with the server…",
+                                    val statusText = when {
+                                        repairingPq -> "Rotating and publishing Ward PQ prekeys…"
+                                        repairing -> "Generating and publishing OMEMO 2 keys…"
+                                        diagRunning -> "Checking encryption keys and server PEP status…"
+                                        else -> "Comparing local keys with the server…"
+                                    }
+                                    Text(statusText,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -467,6 +498,16 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                     item { SettingsSectionLabel("Diagnostics") }
                     item {
                         SettingsGroup {
+                            ActionRow(Icons.Filled.BugReport, if (diagRunning) "Running diagnostics…" else "Encryption diagnostics",
+                                "Inspect PQ, OMEMO 2, and legacy OMEMO health and recent decrypt errors",
+                                iconColor = WardIconColors.purple, enabled = !diagRunning) {
+                                diagRunning = true
+                                vm.encryptionDiagnostics { report ->
+                                    diagRunning = false
+                                    diagReport = report
+                                }
+                            }
+                            SettingsDivider()
                             ActionRow(Icons.Filled.Code, "XML console", "Watch, search and send raw XMPP stanzas",
                                 iconColor = WardIconColors.blue) { onNavigate("xml") }
                             SettingsDivider()
@@ -505,6 +546,43 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     val devAcc = devicesAccount
     if (devAcc != null) {
         DevicesSheet(vm, devAcc.id, devAcc.jid, own = true) { devicesAccount = null }
+    }
+    val report = diagReport
+    if (report != null) {
+        AlertDialog(
+            onDismissRequest = { diagReport = null },
+            title = { Text("Encryption diagnostics") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        report,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cb = context.getSystemService(android.content.ClipboardManager::class.java)
+                    cb?.setPrimaryClip(android.content.ClipData.newPlainText("Ward Encryption Diagnostics", report))
+                    diagReport = null
+                    scope.launch { snackbar.showSnackbar("Copied diagnostic report") }
+                }) { Text("Copy report") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        diagReport = null
+                        diagRunning = true
+                        vm.encryptionDiagnostics { fresh ->
+                            diagRunning = false
+                            diagReport = fresh
+                        }
+                    }) { Text("Re-run") }
+                    TextButton(onClick = { diagReport = null }) { Text("Close") }
+                }
+            },
+        )
     }
 }
 

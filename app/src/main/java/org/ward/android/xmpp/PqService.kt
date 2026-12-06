@@ -105,6 +105,58 @@ class PqService(
         }
     }
 
+    data class Diagnostics(
+        val deviceId: Long,
+        val fingerprint: String,
+        val opkCount: Int,
+        val pqopkCount: Int,
+        val sessionCount: Int,
+        val published: Boolean,
+        val listedOnServer: Boolean,
+        val lastSpkRotation: Long,
+    )
+
+    fun diagnostics(): Diagnostics {
+        val serverList = fetchDevicesFromServer(account.jid)
+        return synchronized(lock) {
+            val id = disk.identity
+            Diagnostics(
+                deviceId = id?.deviceId ?: 0L,
+                fingerprint = id?.fingerprint ?: "",
+                opkCount = id?.opks?.size ?: 0,
+                pqopkCount = id?.pqopks?.size ?: 0,
+                sessionCount = disk.sessions.size,
+                published = published,
+                listedOnServer = id != null && id.deviceId in serverList,
+                lastSpkRotation = disk.lastSpkRotation,
+            )
+        }
+    }
+
+    /**
+     * Keep this device's identity key and device ID (preserving verified fingerprints), rotate
+     * signed prekeys, top up OPKs/PQOPKs to 100, drop wedged local PQ sessions so peers cleanly
+     * re-handshake via PQXDH, and republish the bundle + device list to PEP.
+     */
+    fun repair(): String = synchronized(lock) {
+        val id = disk.identity ?: return "${account.jid}: Ward PQ identity missing"
+        val cleared = disk.sessions.size
+        disk.sessions.clear()
+        PqCrypto.rotatePrekeys(
+            id, account.jid,
+            TARGET_PRE_KEYS, TARGET_PRE_KEYS,
+            TARGET_PRE_KEYS, TARGET_PRE_KEYS,
+            rotateSpk = true,
+            rotatePqspk = true,
+        )
+        disk.lastSpkRotation = System.currentTimeMillis()
+        published = false
+        saveDisk()
+        val ok = runCatching { publish() }.getOrDefault(false)
+        "${account.jid}: Ward PQ device ${id.deviceId} repaired " +
+            "(${id.opks.size} OPKs, ${id.pqopks.size} PQOPKs, cleared $cleared sessions, published=$ok)"
+    }
+
     fun hasPeerDevices(jid: String): Boolean {
         val devs = peerDeviceLists[jid] ?: return false
         return if (jid == account.jid) devs.any { it != deviceId } else devs.isNotEmpty()

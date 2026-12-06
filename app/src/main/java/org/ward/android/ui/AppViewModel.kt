@@ -248,6 +248,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onResult(result)
     }
 
+    fun repairPq(onResult: (String) -> Unit) = viewModelScope.launch {
+        val result = withContext(Dispatchers.IO) {
+            runCatching { core.repairPq() }.getOrElse { it.message ?: "Ward PQ repair failed" }
+        }
+        onResult(result)
+    }
+
+    fun encryptionDiagnostics(onResult: (String) -> Unit) = viewModelScope.launch {
+        val result = withContext(Dispatchers.IO) {
+            runCatching { core.encryptionDiagnostics() }.getOrElse { it.message ?: "Diagnostics failed" }
+        }
+        onResult(result)
+    }
+
     fun resyncHistory(accountId: Long?, onResult: (String) -> Unit) = viewModelScope.launch {
         val result = withContext(Dispatchers.IO) {
             runCatching { core.resyncHistory(accountId) }.getOrElse { it.message ?: "History re-sync failed" }

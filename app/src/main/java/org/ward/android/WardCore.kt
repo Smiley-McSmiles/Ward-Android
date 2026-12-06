@@ -218,6 +218,18 @@ class WardCore private constructor(val context: Context) {
         return all.joinToString("\n") { s -> s.repairOmemo2() ?: "${s.account.jid}: not connected" }
     }
 
+    fun repairPq(): String {
+        val all = allSessions()
+        if (all.isEmpty()) return "No connected accounts. Connect an account and try again."
+        return all.joinToString("\n") { s -> s.repairPq() ?: "${s.account.jid}: not connected" }
+    }
+
+    fun encryptionDiagnostics(): String {
+        val all = allSessions()
+        if (all.isEmpty()) return "No connected accounts. Connect an account and try again."
+        return all.joinToString("\n\n") { s -> s.encryptionDiagnostics() }
+    }
+
     /**
      * Reconcile local OMEMO state with the server's published device lists. This deliberately
      * fetches from PEP first, because the local database can contain devices that were removed

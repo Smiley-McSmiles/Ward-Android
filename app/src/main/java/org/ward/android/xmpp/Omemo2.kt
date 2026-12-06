@@ -1441,6 +1441,30 @@ class Omemo2(
     }
 
     fun fingerprint(): String = hex(edIdentity)
+    data class Diagnostics(
+        val deviceId: Int,
+        val fingerprint: String,
+        val preKeyCount: Int,
+        val sessionCount: Int,
+        val badVersionSessions: Int,
+        val listedOnServer: Boolean,
+    )
+
+    fun diagnostics(): Diagnostics {
+        val serverList = runCatching { fetchDevices(account.jid, force = true) }.getOrDefault(emptyList())
+        return synchronized(lock) {
+            val badVer = sessions.values.count { !it.isFresh && it.sessionState.sessionVersion != VERSION }
+            Diagnostics(
+                deviceId = deviceId,
+                fingerprint = fingerprint(),
+                preKeyCount = preKeys.size,
+                sessionCount = sessions.size,
+                badVersionSessions = badVer,
+                listedOnServer = deviceId in serverList,
+            )
+        }
+    }
+
     fun deviceIds(): List<Int> = ownDevices()
     fun removePublished() {
         runCatching { PubSubManager.getInstanceFor(conn, conn.user.asBareJid()).deleteNode(DEVICES) }
