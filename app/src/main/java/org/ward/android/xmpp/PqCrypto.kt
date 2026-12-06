@@ -526,12 +526,13 @@ object PqCrypto {
         val v = parseAndVerifyBundle(ownJid, peerJid, peerDeviceId, bundle)
         val (ekASk, ekAPk) = generateX25519Pair()
         val (pqKeyId, isPqopk, pqEkBytes) = if (v.pqopks.isNotEmpty()) {
-            Triple(v.pqopks[0].first, true, v.pqopks[0].second)
+            val picked = v.pqopks[rng.nextInt(v.pqopks.size)]
+            Triple(picked.first, true, picked.second)
         } else {
             Triple(v.pqspkId, false, v.pqspk)
         }
         val (pqCt, ssPq) = mlkemEncapsulate(pqEkBytes)
-        val opk = v.opks.firstOrNull()
+        val opk = if (v.opks.isNotEmpty()) v.opks[rng.nextInt(v.opks.size)] else null
         val ikXSk = b64DecodeExact(identity.ikXSkB64, 32, "ik_x_sk")
         val dh1 = x25519Dh(ikXSk, v.spk)
         val dh2 = x25519Dh(ekASk, v.ikX)

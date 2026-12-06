@@ -110,6 +110,20 @@ class PqService(
         return if (jid == account.jid) devs.any { it != deviceId } else devs.isNotEmpty()
     }
 
+    fun forget(jid: String) = synchronized(lock) {
+        val prefix = "$jid:"
+        disk.sessions.keys.removeAll { it.startsWith(prefix) }
+        disk.deviceLists.remove(jid)
+        disk.deviceLabels.remove(jid)
+        peerDeviceLists.remove(jid)
+        saveDisk()
+    }
+
+    fun forgetDevice(jid: String, devId: Long) = synchronized(lock) {
+        disk.sessions.remove("$jid:$devId")
+        saveDisk()
+    }
+
     fun publish(): Boolean = synchronized(lock) {
         val id = disk.identity ?: return false
         val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))
@@ -266,6 +280,7 @@ class PqService(
             return null
         }
         disk.sessions[sessKey] = res.session
+        val consumedPrekey = res.consumedOpkId != null || res.consumedPqopkId != null
         val rotateDue = System.currentTimeMillis() - disk.lastSpkRotation > SPK_ROTATE_MS
         val (newBundle, changed) = PqCrypto.rotatePrekeys(
             id, account.jid,
@@ -275,7 +290,7 @@ class PqService(
         )
         if (rotateDue) disk.lastSpkRotation = System.currentTimeMillis()
         saveDisk()
-        if (changed) {
+        if (changed || consumedPrekey) {
             core.scope.launch(Dispatchers.IO) {
                 runCatching {
                     val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))

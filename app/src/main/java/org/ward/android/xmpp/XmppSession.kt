@@ -2415,6 +2415,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 val bare = JidCreate.entityBareFrom(jid)
                 roster?.getEntry(bare)?.let { roster?.removeEntry(it) }
                 omemo2?.forget(jid)
+                pq?.forget(jid)
                 forgetLegacy(jid)
                 core.dao.deleteContact(account.id, jid)
                 core.dao.deleteDevicesFor(account.id, jid)
@@ -2430,8 +2431,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     fun forgetDevice(jid: String, deviceId: Long, protocol: String) {
         scope.launch(Dispatchers.IO) {
             runCatching {
-                if (protocol == "omemo2") omemo2?.forgetDevice(jid, deviceId.toInt())
-                else forgetLegacyDevice(jid, deviceId.toInt())
+                when (protocol) {
+                    "pq" -> pq?.forgetDevice(jid, deviceId)
+                    "omemo2" -> omemo2?.forgetDevice(jid, deviceId.toInt())
+                    else -> forgetLegacyDevice(jid, deviceId.toInt())
+                }
                 core.dao.deleteDevice(account.id, jid, deviceId, protocol)
             }
         }
@@ -2695,6 +2699,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     fun trustDevice(jid: String, deviceId: Long, fingerprint: String, trusted: Boolean, protocol: String = "omemo") {
+        if (protocol == "pq") {
+            scope.launch(Dispatchers.IO) {
+                runCatching { core.dao.setTrust(account.id, jid, deviceId, "pq", if (trusted) "verified" else "distrusted") }
+            }
+            return
+        }
         if (protocol == "omemo2") {
             scope.launch(Dispatchers.IO) {
                 omemo2?.rememberTrust(jid, deviceId.toInt(), if (trusted) "verified" else "distrusted")
