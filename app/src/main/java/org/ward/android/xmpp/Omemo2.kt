@@ -28,6 +28,7 @@ import org.ward.omemo2.signal.protocol.CiphertextMessage
 import org.ward.omemo2.signal.protocol.PreKeySignalMessage
 import org.ward.omemo2.signal.protocol.SignalMessage
 import org.ward.omemo2.signal.ratchet.AliceSignalProtocolParameters
+import org.ward.omemo2.signal.ratchet.BobSignalProtocolParameters
 import org.ward.omemo2.signal.ratchet.RatchetingSession
 import org.ward.omemo2.signal.util.KeyHelper
 import org.ward.omemo2.signal.util.guava.Optional as SignalOptional
@@ -1165,6 +1166,44 @@ class Omemo2(
         decryptKeyAndPayload(senderBare, senderDev, toJid, blob, kex, payload)
     }
 
+    /**
+     * Process an incoming OMEMO 2 PreKeySignalMessage (kex=true) with sessionVersion forced to
+     * VERSION (4). Libsignal's SessionBuilder.processV3 calls record.archiveCurrentState() without
+     * resetting the new state's version, which leaves it at v3 and causes "Message version 4, but
+     * session version 3" whenever a peer starts a replacement session.
+     */
+    private fun decryptPreKey(address: SignalProtocolAddress, cipher: SessionCipher, pk: PreKeySignalMessage): ByteArray {
+        val record = loadSession(address, VERSION)
+        if (!record.hasSessionState(pk.messageVersion, pk.baseKey.serialize())) {
+            if (!isTrustedIdentity(address, pk.identityKey, IdentityKeyStore.Direction.RECEIVING)) {
+                throw UntrustedIdentityException(address.name, pk.identityKey)
+            }
+            val ourSpk = loadSignedPreKey(pk.signedPreKeyId).keyPair
+            val ourOtpk = if (pk.preKeyId.isPresent) {
+                SignalOptional.of(loadPreKey(pk.preKeyId.get()).keyPair)
+            } else {
+                SignalOptional.absent()
+            }
+            val params = BobSignalProtocolParameters.newBuilder()
+                .setTheirBaseKey(pk.baseKey)
+                .setTheirIdentityKey(pk.identityKey)
+                .setOurIdentityKey(identity)
+                .setOurSignedPreKey(ourSpk)
+                .setOurRatchetKey(ourSpk)
+                .setOurOneTimePreKey(ourOtpk)
+                .create()
+            if (!record.isFresh) record.archiveCurrentState()
+            record.sessionState.setSessionVersion(VERSION)
+            RatchetingSession.initializeSession(record.sessionState, params)
+            record.sessionState.setLocalRegistrationId(registrationId)
+            record.sessionState.setRemoteRegistrationId(pk.registrationId)
+            record.sessionState.setAliceBaseKey(pk.baseKey.serialize())
+            saveIdentity(address, pk.identityKey)
+            storeSession(address, record)
+        }
+        return cipher.decrypt(pk.whisperMessage)
+    }
+
     private fun decryptKeyAndPayload(
         senderBare: String,
         senderDev: Int,
@@ -1180,7 +1219,7 @@ class Omemo2(
             val keyMaterial = if (kex) {
                 val pk = PreKeySignalMessage(blob, VERSION)
                 usedPreKey = pk.preKeyId?.takeIf { it.isPresent }?.get()
-                cipher.decrypt(pk)
+                decryptPreKey(address, cipher, pk)
             } else {
                 var signalFailure: Exception? = null
                 try {
@@ -1192,7 +1231,7 @@ class Omemo2(
                     try {
                         val pk = PreKeySignalMessage(blob, VERSION)
                         usedPreKey = pk.preKeyId?.takeIf { it.isPresent }?.get()
-                        cipher.decrypt(pk)
+                        decryptPreKey(address, cipher, pk)
                     } catch (e2: Exception) {
                         val primary = signalFailure
                         core.addXmlLog(account.id, true,
