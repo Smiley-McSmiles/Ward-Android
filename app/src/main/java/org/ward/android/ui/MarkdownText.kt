@@ -43,9 +43,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private data class TaskItem(val checked: Boolean, val text: String, val index: Int, val indent: Int)
+internal data class TaskItem(val checked: Boolean, val text: String, val index: Int, val indent: Int)
 
-private sealed class Block {
+internal sealed class Block {
     data class Paragraph(val text: String) : Block()
     data class Heading(val level: Int, val text: String) : Block()
     data object Rule : Block()
@@ -472,7 +472,7 @@ private fun headingMatch(line: String): Pair<Int, String>? {
 private fun isRule(line: String): Boolean =
     line.trim().matches(Regex("^(?:-{3,}|\\*{3,}|_{3,})$"))
 
-private fun parseBlocks(text: String): List<Block> {
+internal fun parseBlocks(text: String): List<Block> {
     val out = mutableListOf<Block>()
     val lines = text.replace("\r\n", "\n").split('\n')
     var i = 0
@@ -581,7 +581,7 @@ private fun parseBlocks(text: String): List<Block> {
     return out
 }
 
-private fun inline(text: String, color: Color, linkColor: Color): AnnotatedString {
+internal fun inline(text: String, color: Color, linkColor: Color): AnnotatedString {
     val b = AnnotatedString.Builder()
     appendInline(b, text, null, color, linkColor)
     return b.toAnnotatedString()
@@ -630,29 +630,26 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
                 i = end + 1; continue
             }
         }
-        // Inline LaTeX $ ... $ (strict rules to avoid currency like $5 or $10 and $20)
-        if (c == '$' && i + 1 < src.length && src[i + 1] != '$' && !src[i + 1].isWhitespace()) {
-            var j = i + 1
-            var closeIdx = -1
-            while (j < src.length) {
-                if (src[j] == '\\' && j + 1 < src.length) {
-                    j += 2; continue
+        // Inline $$ ... $$ (or literal unmatched $$ without letting the second $ open single-$ math)
+        if (c == '$' && i + 1 < src.length && src[i + 1] == '$') {
+            val end = src.indexOf("$$", i + 2)
+            if (end > i + 2) {
+                val inner = src.substring(i + 2, end).trim()
+                if (inner.isNotEmpty()) {
+                    appendLatexInline(b, inner, base)
+                    i = end + 2; continue
                 }
-                if (src[j] == '$') {
-                    if (j > i + 1 && !src[j - 1].isWhitespace() &&
-                        (j + 1 >= src.length || !src[j + 1].isDigit())) {
-                        closeIdx = j
-                    }
-                    break
-                }
-                j++
             }
+            append("$$", base)
+            i += 2; continue
+        }
+        // Inline LaTeX $ ... $ (strict rules to avoid currency like $5/$100 or shell vars like $HOME/$USER)
+        if (c == '$') {
+            val closeIdx = findInlineDollarMathEnd(src, i)
             if (closeIdx > i + 1) {
                 val inner = src.substring(i + 1, closeIdx)
-                if (inner.isNotBlank()) {
-                    appendLatexInline(b, inner, base)
-                    i = closeIdx + 1; continue
-                }
+                appendLatexInline(b, inner, base)
+                i = closeIdx + 1; continue
             }
         }
         // [label](url)

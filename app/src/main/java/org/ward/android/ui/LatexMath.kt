@@ -1,6 +1,7 @@
 package org.ward.android.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -290,6 +292,14 @@ private class LatexParser(private val s: String) {
         while (true) {
             val save = i
             skipWs()
+            if (i < n && s[i] == '\\') {
+                val cmdStart = i
+                val cmd = readCmd()
+                if (cmd == "limits" || cmd == "nolimits") {
+                    continue
+                }
+                i = cmdStart
+            }
             if (i < n && s[i] == '_' && sub == null) {
                 i++
                 sub = readArg()
@@ -536,7 +546,43 @@ private fun nodePlain(node: MathNode): String = when (node) {
     is MathNode.Matrix -> node.rows.joinToString("; ") { r -> r.joinToString(", ") { nodePlain(it) } }
 }
 
-private fun latexToPlain(src: String): String = nodePlain(parseLatex(src))
+internal fun latexToPlain(src: String): String = nodePlain(parseLatex(src))
+
+/**
+ * Currency- and shell-variable-safe scanner for inline `$ ... $` math starting at [start].
+ * Returns the index of the closing `$`, or `-1` if [start] does not open a valid inline math span.
+ *
+ * Rejects prices like `$5`, `$100`, `$5-$10`, `($5) and ($10)`, and shell variables like
+ * `$HOME`, `$HOME/$USER`, and `PATH=$HOME/bin:$PATH`.
+ */
+internal fun findInlineDollarMathEnd(src: String, start: Int): Int {
+    if (start < 0 || start >= src.length || src[start] != '$') return -1
+    if (start + 1 >= src.length) return -1
+    if (start > 0 && (src[start - 1] == '$' || src[start - 1].isLetterOrDigit())) return -1
+    if (src[start + 1] == '$' || src[start + 1].isWhitespace()) return -1
+    var j = start + 1
+    while (j < src.length) {
+        val ch = src[j]
+        if (ch == '\\' && j + 1 < src.length) {
+            j += 2
+            continue
+        }
+        if (ch == '\n' && j + 1 < src.length && src[j + 1] == '\n') {
+            return -1
+        }
+        if (ch == '$') {
+            val validClose = j > start + 1 &&
+                !src[j - 1].isWhitespace() &&
+                (j + 1 >= src.length || (!src[j + 1].isLetterOrDigit() && src[j + 1] != '$'))
+            if (validClose && src.substring(start + 1, j).isNotBlank()) {
+                return j
+            }
+            return -1
+        }
+        j++
+    }
+    return -1
+}
 
 // -------------------------------------------------------------------------------------- Inline AnnotatedString
 fun appendLatexInline(b: AnnotatedString.Builder, src: String, base: SpanStyle?) {
@@ -689,6 +735,13 @@ fun DisplayMathBlock(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(
+                        if (onLongPress != null) {
+                            Modifier.pointerInput(onLongPress) {
+                                detectTapGestures(onLongPress = { onLongPress() })
+                            }
+                        } else Modifier
+                    )
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center

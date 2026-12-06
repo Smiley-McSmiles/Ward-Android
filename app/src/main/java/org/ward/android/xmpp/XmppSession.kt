@@ -121,6 +121,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         private set
     private val gson = Gson()
     private val legacyDeviceRefreshes = mutableSetOf<String>()
+    private val decryptedLegacyCarbons = ConcurrentHashMap<Int, Long>()
     private val avatarWatches = mutableSetOf<String>()
     private val avatarFetches = mutableSetOf<String>()
     private val vcardAvatarFetches = mutableSetOf<String>()
@@ -728,7 +729,29 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                         hasEncryptedElement(raw, Ns.PQ) -> scope.launch { processPq(carbonCopy, dir, raw) }
                         hasEncryptedElement(raw, Ns.OMEMO2) -> scope.launch { processOmemo2(carbonCopy, dir, raw) }
                         // legacy OMEMO copies arrive through OmemoMessageListener.onOmemoCarbonCopyReceived
-                        carbonCopy.getExtensionElement("encrypted", Ns.OMEMO) != null -> Unit
+                        carbonCopy.getExtensionElement("encrypted", Ns.OMEMO) != null -> {
+                            val ownId = runCatching { omemo?.ownDevice?.deviceId }.getOrNull()
+                            val hasPayload = Regex("<payload\\b").containsMatchIn(raw)
+                            val forUs = ownId != null && Regex("rid=['\"]$ownId['\"]").containsMatchIn(raw)
+                            if (forUs && hasPayload) {
+                                val from = carbonCopy.from?.asEntityBareJidIfPossible()?.toString()
+                                    ?: carbonCopy.from?.toString() ?: "unknown"
+                                val sid = Regex("sid=['\"](\\d+)['\"]").find(raw)?.groupValues?.get(1) ?: "?"
+                                if (!omemoReady) {
+                                    core.addXmlLog(account.id, true,
+                                        "Legacy OMEMO decrypt failed for carbon copy from $from/$sid: legacy OMEMO not ready")
+                                } else {
+                                    val carbonKey = System.identityHashCode(carbonCopy)
+                                    scope.launch {
+                                        delay(2_500L)
+                                        if (decryptedLegacyCarbons.remove(carbonKey) == null) {
+                                            core.addXmlLog(account.id, true,
+                                                "Legacy OMEMO decrypt failed for carbon copy from $from/$sid (id=${carbonCopy.stanzaId ?: "none"})")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         carbonCopy.ext("openpgp", Ns.OPENPGP) != null -> if (dir == 0) scope.launch { processPgp(carbonCopy) }
                         else -> processMessage(carbonCopy, directionOverride = dir)
                     }
@@ -818,6 +841,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     }
                 }
                 override fun onOmemoCarbonCopyReceived(direction: CarbonExtension.Direction, carbonCopy: Message, wrappingMessage: Message, decrypted: OmemoMessage.Received) {
+                    val now = System.currentTimeMillis()
+                    decryptedLegacyCarbons[System.identityHashCode(carbonCopy)] = now
+                    if (decryptedLegacyCarbons.size > 100) {
+                        decryptedLegacyCarbons.entries.removeIf { now - it.value > 60_000L }
+                    }
                     val dir = if (direction == CarbonExtension.Direction.sent) 1 else 0
                     processMessage(carbonCopy, directionOverride = dir, decryptedBody = decrypted.body,
                         senderDevice = decrypted.senderDevice.deviceId.toLong(), encrypted = "omemo")
@@ -1235,7 +1263,19 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         val content = mgr.decrypt(msg, raw)
         if (content == null) {
             val forUs = Regex("rid=['\"]${mgr.deviceId}['\"]").containsMatchIn(raw)
-            if (forUs) saveUnreadablePq(msg, direction)
+            if (forUs) {
+                saveUnreadablePq(msg, direction)
+                val senderBare = msg.from?.asEntityBareJidIfPossible()?.toString()
+                val sid = Regex("sid=['\"](\\d+)['\"]").find(raw)?.groupValues?.get(1)?.toLongOrNull()
+                if (senderBare != null && sid != null && sid > 0L) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { mgr.sendKeyExchange(senderBare, sid) }
+                            .onFailure {
+                                core.addXmlLog(account.id, false, "Ward PQ self-heal failed for $senderBare:$sid: ${it.message}")
+                            }
+                    }
+                }
+            }
             return
         }
         val fromBare = msg.from?.asBareJid()?.toString()
@@ -1277,7 +1317,19 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         if (content == null) {
             // Only complain when the stanza actually contained a key for this device.
             val forUs = Regex("rid=['\"]${mgr.deviceId}['\"]").containsMatchIn(raw)
-            if (forUs) saveUnreadableOmemo2(msg, direction)
+            if (forUs) {
+                saveUnreadableOmemo2(msg, direction)
+                val senderBare = msg.from?.asEntityBareJidIfPossible()?.toString()
+                val sid = Regex("sid=['\"](\\d+)['\"]").find(raw)?.groupValues?.get(1)?.toIntOrNull()
+                if (senderBare != null && sid != null && sid > 0) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { mgr.sendKeyExchange(senderBare, sid) }
+                            .onFailure {
+                                core.addXmlLog(account.id, false, "OMEMO 2 self-heal failed for $senderBare/$sid: ${it.message}")
+                            }
+                    }
+                }
+            }
             return
         }
         if (content.empty) return
@@ -2213,6 +2265,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             var msgs = query.page.forwarded
             var decrypted: List<MessageOrOmemoMessage>? = null
             if (omemoReady) runCatching { decrypted = omemo?.decryptMamQueryResult(query) }
+                .onFailure { core.addXmlLog(account.id, true, "Legacy OMEMO decrypt failed for MAM batch: ${it.message}") }
             processMam(msgs, decrypted)
             rememberCursor()
             var guard = 0
@@ -2221,6 +2274,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 // pageNext replaces query.page: decrypt each page and keep its <delay>, as for the first.
                 var more: List<MessageOrOmemoMessage>? = null
                 if (omemoReady) runCatching { more = omemo?.decryptMamQueryResult(query) }
+                    .onFailure { core.addXmlLog(account.id, true, "Legacy OMEMO decrypt failed for MAM batch: ${it.message}") }
                 processMam(query.page.forwarded, more)
                 rememberCursor()
             }
@@ -2260,6 +2314,17 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     senderDevice = d.senderDevice.deviceId.toLong(), encrypted = "omemo", timestampOverride = delay)
             } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
                 isClientFallbackNotice(msg.body ?: "")) {
+                if (hasEncryptedElement(raw, Ns.OMEMO) || msg.getExtensionElement("encrypted", Ns.OMEMO) != null) {
+                    val ownId = runCatching { omemo?.ownDevice?.deviceId }.getOrNull()
+                    val hasPayload = Regex("<payload\\b").containsMatchIn(raw)
+                    val forUs = ownId != null && Regex("rid=['\"]$ownId['\"]").containsMatchIn(raw)
+                    if (forUs && hasPayload) {
+                        val from = msg.from?.asEntityBareJidIfPossible()?.toString() ?: msg.from?.toString() ?: "unknown"
+                        val sid = Regex("sid=['\"](\\d+)['\"]").find(raw)?.groupValues?.get(1) ?: "?"
+                        core.addXmlLog(account.id, true,
+                            "Legacy OMEMO decrypt failed in MAM from $from/$sid (id=${msg.stanzaId ?: "none"})")
+                    }
+                }
                 // An encrypted stanza we could not open for this device (or its plaintext fallback notice).
                 return@forEachIndexed
             } else {
@@ -2385,6 +2450,17 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 processGroupMessage(muc, msg, d.body, d.senderDevice.deviceId.toLong(), "omemo", selfNick)
             } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
                 isClientFallbackNotice(msg.body ?: "")) {
+                if (hasEncryptedElement(raw, Ns.OMEMO) || msg.getExtensionElement("encrypted", Ns.OMEMO) != null) {
+                    val ownId = runCatching { omemo?.ownDevice?.deviceId }.getOrNull()
+                    val hasPayload = Regex("<payload\\b").containsMatchIn(raw)
+                    val forUs = ownId != null && Regex("rid=['\"]$ownId['\"]").containsMatchIn(raw)
+                    if (forUs && hasPayload) {
+                        val from = msg.from?.toString() ?: "unknown"
+                        val sid = Regex("sid=['\"](\\d+)['\"]").find(raw)?.groupValues?.get(1) ?: "?"
+                        core.addXmlLog(account.id, true,
+                            "Legacy OMEMO decrypt failed in group MAM from $from/$sid (id=${msg.stanzaId ?: "none"})")
+                    }
+                }
                 return@forEachIndexed
             } else {
                 processGroupMessage(muc, msg, selfNick = selfNick)
@@ -2511,7 +2587,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 t.contains("decrypt failed", ignoreCase = true) ||
                     t.contains("setup error", ignoreCase = true) ||
                     t.contains("OMEMO unavailable", ignoreCase = true) ||
-                    t.contains("session with", ignoreCase = true) && t.contains("failed", ignoreCase = true)
+                    (t.contains("self-heal", ignoreCase = true) && t.contains("failed", ignoreCase = true)) ||
+                    (t.contains("session with", ignoreCase = true) && t.contains("failed", ignoreCase = true))
             }
             .takeLast(8)
         if (recentErrors.isNotEmpty()) {

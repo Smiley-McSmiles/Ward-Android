@@ -50,6 +50,7 @@ class PqService(
         private const val MIN_PRE_KEYS = 25
         private const val TARGET_PRE_KEYS = 100
         private const val SPK_ROTATE_MS = 7L * 24 * 60 * 60 * 1000
+        private const val SELF_HEAL_COOLDOWN_MS = 5L * 60 * 1000
     }
 
     data class Disk(
@@ -78,6 +79,7 @@ class PqService(
     }
     private var published = false
     private val watched = HashSet<String>()
+    private val lastSelfHeal = HashMap<String, Long>()
 
     val deviceId: Long
         get() = disk.identity?.deviceId ?: 0L
@@ -142,6 +144,7 @@ class PqService(
         val id = disk.identity ?: return "${account.jid}: Ward PQ identity missing"
         val cleared = disk.sessions.size
         disk.sessions.clear()
+        lastSelfHeal.clear()
         PqCrypto.rotatePrekeys(
             id, account.jid,
             TARGET_PRE_KEYS, TARGET_PRE_KEYS,
@@ -165,6 +168,7 @@ class PqService(
     fun forget(jid: String) = synchronized(lock) {
         val prefix = "$jid:"
         disk.sessions.keys.removeAll { it.startsWith(prefix) }
+        lastSelfHeal.keys.removeAll { it.startsWith(prefix) }
         disk.deviceLists.remove(jid)
         disk.deviceLabels.remove(jid)
         peerDeviceLists.remove(jid)
@@ -173,6 +177,7 @@ class PqService(
 
     fun forgetDevice(jid: String, devId: Long) = synchronized(lock) {
         disk.sessions.remove("$jid:$devId")
+        lastSelfHeal.remove("$jid:$devId")
         saveDisk()
     }
 
@@ -313,6 +318,67 @@ class PqService(
             saveDisk()
             buildEncryptedXml(id.deviceId, out.envelopes, out.payloadB64)
         }
+
+    /**
+     * Self-heal a broken Ward PQ session with a specific peer device by dropping the local
+     * session, fetching a fresh PEP bundle, re-initializing PQXDH, and sending an empty
+     * key-exchange message. Rate-limited per (jid, deviceId) to prevent key-exchange loops.
+     */
+    fun sendKeyExchange(toBare: String, peerDevId: Long): Boolean = synchronized(lock) {
+        if (!conn.isConnected || peerDevId <= 0L) return@synchronized false
+        if (toBare.equals(account.jid, ignoreCase = true) && peerDevId == deviceId) return@synchronized false
+        val key = "$toBare:$peerDevId"
+        val now = System.currentTimeMillis()
+        val last = lastSelfHeal[key] ?: 0L
+        if (now - last < SELF_HEAL_COOLDOWN_MS) return@synchronized false
+        lastSelfHeal[key] = now
+
+        if (!published) runCatching { publish() }
+        val id = disk.identity ?: return@synchronized false
+        disk.sessions.remove(key)
+        val bundle = fetchBundle(toBare, peerDevId)
+        if (bundle == null) {
+            saveDisk()
+            core.addXmlLog(account.id, false, "Ward PQ self-heal failed for $key: bundle unavailable")
+            return@synchronized false
+        }
+        val (sess, fp) = runCatching {
+            PqCrypto.initSession(id, account.jid, toBare, peerDevId, bundle)
+        }.getOrElse { e ->
+            saveDisk()
+            core.addXmlLog(account.id, false, "Ward PQ self-heal initSession failed for $key: ${e.message}")
+            return@synchronized false
+        }
+        val trust = currentTrust(toBare, peerDevId, fp)
+        if (trust == "distrusted" || (core.settings.string("encryption.trust", "btbv") == "manual" && trust == "undecided")) {
+            saveDisk()
+            return@synchronized false
+        }
+        disk.sessions[key] = sess
+        upsertDeviceTrust(toBare, peerDevId, fp)
+        val out = runCatching {
+            PqCrypto.encryptMessages(id, disk.sessions, account.jid, null, listOf(PqCrypto.TargetInput(toBare, peerDevId)))
+        }.getOrElse { e ->
+            saveDisk()
+            core.addXmlLog(account.id, false, "Ward PQ self-heal encrypt failed for $key: ${e.message}")
+            return@synchronized false
+        }
+        disk.sessions.putAll(out.updatedSessions)
+        saveDisk()
+        val encXml = buildEncryptedXml(id.deviceId, out.envelopes, out.payloadB64)
+        runCatching {
+            val msg = StanzaBuilder.buildMessage().ofType(Message.Type.chat).to(toBare)
+                .addExtension(RawExtension("encrypted", NS, encXml))
+                .addExtension(RawExtension("store", Ns.HINTS, "<store xmlns='${Ns.HINTS}'/>"))
+                .build()
+            conn.sendStanza(msg)
+            core.addXmlLog(account.id, false, "Ward PQ self-heal key exchange sent to $key")
+            true
+        }.getOrElse { e ->
+            core.addXmlLog(account.id, false, "Ward PQ self-heal send failed for $key: ${e.message}")
+            false
+        }
+    }
 
     fun decrypt(msg: Message, rawXml: String): DecryptedContent? = synchronized(lock) {
         val id = disk.identity ?: return null

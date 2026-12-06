@@ -90,6 +90,7 @@ class Omemo2(
         const val VERSION = 4
         private const val MIN_PRE_KEYS = 25
         private const val DEVICE_CACHE_MS = 30_000L
+        private const val SELF_HEAL_COOLDOWN_MS = 5L * 60 * 1000
         /**
          * Write an OMEMO 2 state file from keys parsed out of a Ward GTK device backup.
          * Session records are intentionally not carried across the two serialization formats;
@@ -237,6 +238,7 @@ class Omemo2(
     private val verified = HashSet<String>()
     private val deviceCache = HashMap<String, CachedDevices>()
     private val bundleCache = HashMap<String, CachedBundle>()
+    private val lastSelfHeal = HashMap<String, Long>()
 
     @Volatile private var published = false
     private var configured = false
@@ -1288,6 +1290,66 @@ class Omemo2(
         }
     }
 
+    /**
+     * Self-heal a broken OMEMO 2 session with a specific peer device by dropping the local
+     * session, fetching a fresh bundle from PEP, and sending an empty key-exchange message.
+     * Rate-limited per (jid, deviceId) to prevent key-exchange loops.
+     */
+    fun sendKeyExchange(toBare: String, peerDevId: Int): Boolean = synchronized(lock) {
+        if (!conn.isConnected || peerDevId <= 0) return@synchronized false
+        if (toBare.equals(account.jid, ignoreCase = true) && peerDevId == deviceId) return@synchronized false
+        val k = "$toBare|$peerDevId"
+        val now = System.currentTimeMillis()
+        val last = lastSelfHeal[k] ?: 0L
+        if (now - last < SELF_HEAL_COOLDOWN_MS) return@synchronized false
+        lastSelfHeal[k] = now
+
+        if (!published && !publish()) return@synchronized false
+        sessions.remove(k)
+        disk.sessions.remove(k)
+        bundleCache.remove(k)
+        val bundle = fetchBundle(toBare, peerDevId)
+        if (bundle == null) {
+            save()
+            core.addXmlLog(account.id, false, "OMEMO 2 self-heal failed for $toBare/$peerDevId: bundle unavailable")
+            return@synchronized false
+        }
+        val address = SignalProtocolAddress(toBare, peerDevId)
+        try {
+            if (!verifyBundleSignature(bundle)) throw InvalidKeyException("Invalid OMEMO 2 signed pre key signature")
+            createSession(address, bundle)
+            bundleCache.remove(k)
+        } catch (e: Exception) {
+            save()
+            core.addXmlLog(account.id, false, "OMEMO 2 self-heal session init failed for $toBare/$peerDevId: ${e.message}")
+            return@synchronized false
+        }
+        val (_, keyMaterial) = encryptPayload(ByteArray(0))
+        val cipher = SessionCipher(this, address).also { it.setVersion(VERSION) }
+        val msg = try {
+            cipher.encrypt(keyMaterial)
+        } catch (e: Exception) {
+            core.addXmlLog(account.id, false, "OMEMO 2 self-heal encrypt failed for $toBare/$peerDevId: ${e.message}")
+            return@synchronized false
+        }
+        val kexAttr = if (msg.type == CiphertextMessage.PREKEY_TYPE) " kex='true'" else ""
+        val xml = "<encrypted xmlns='$NS'><header sid='$deviceId'>" +
+            "<keys jid='${escape(toBare)}'><key rid='$peerDevId'$kexAttr>${b64(msg.serialize())}</key></keys>" +
+            "</header></encrypted>"
+        try {
+            val stanza = StanzaBuilder.buildMessage().ofType(Message.Type.chat).to(toBare)
+                .addExtension(RawExtension("encrypted", NS, xml))
+                .addExtension(RawExtension("store", Ns.HINTS, "<store xmlns='${Ns.HINTS}'/>"))
+                .build()
+            conn.sendStanza(stanza)
+            core.addXmlLog(account.id, false, "OMEMO 2 self-heal key exchange sent to $toBare/$peerDevId")
+            true
+        } catch (e: Exception) {
+            core.addXmlLog(account.id, false, "OMEMO 2 self-heal send failed for $toBare/$peerDevId: ${e.message}")
+            false
+        }
+    }
+
     /** Fallback for stanzas whose <encrypted> element was not parsed by Smack. */
     private fun decryptDom(msg: Message, raw: String): Content? {
         if (!raw.contains("urn:xmpp:omemo:2")) return null
@@ -1390,6 +1452,7 @@ class Omemo2(
         synchronized(lock) {
             val prefix = "$bareJid|$devId"
             bundleCache.remove(prefix)
+            lastSelfHeal.remove(prefix)
             sessions.remove(prefix)
             identities.remove(prefix)
             trusted.remove(prefix)
@@ -1406,6 +1469,7 @@ class Omemo2(
             val prefix = "$bareJid|"
             deviceCache.remove(bareJid)
             bundleCache.keys.removeIf { it.startsWith(prefix) }
+            lastSelfHeal.keys.removeIf { it.startsWith(prefix) }
             sessions.keys.removeIf { it.startsWith(prefix) }
             identities.keys.removeIf { it.startsWith(prefix) }
             trusted.keys.removeIf { it.startsWith(prefix) }
