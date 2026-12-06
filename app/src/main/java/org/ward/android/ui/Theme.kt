@@ -3,25 +3,43 @@ package org.ward.android.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -30,7 +48,10 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.delay
 import org.ward.android.data.SettingsStore
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Time formatting is shared by the chat list, message bubbles and message details. */
 val LocalTimeFormat = compositionLocalOf { "system" }
@@ -185,7 +206,17 @@ fun WardTheme(settings: SettingsStore, content: @Composable () -> Unit) {
     }
 
     val baseDensity = LocalDensity.current
-    val textScale = (settingsState["appearance.text_scale"]?.toFloatOrNull() ?: 100f).coerceIn(80f, 200f) / 100f
+    val persistedPct = (settingsState["appearance.text_scale"]?.toFloatOrNull() ?: 100f).coerceIn(80f, 180f)
+    val latestPersistedPct by rememberUpdatedState(persistedPct)
+    var pinchingPct by remember { mutableStateOf<Float?>(null) }
+    var zoomBadgePct by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(pinchingPct, zoomBadgePct) {
+        if (pinchingPct == null && zoomBadgePct != null) {
+            delay(900L)
+            zoomBadgePct = null
+        }
+    }
+    val textScale = (pinchingPct ?: persistedPct) / 100f
     CompositionLocalProvider(
         LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * textScale),
         LocalAvatarShapeRounded provides (settingsState["appearance.avatar_shape"] == "rounded"),
@@ -195,7 +226,73 @@ fun WardTheme(settings: SettingsStore, content: @Composable () -> Unit) {
         MaterialTheme(colorScheme = colors, typography = typography, shapes = shapes) {
             // Screens draw on a raw background rather than a Surface. Without this, unstyled Text
             // falls back to Compose's default black content colour and disappears in dark mode.
-            CompositionLocalProvider(LocalContentColor provides colors.onBackground, content = content)
+            CompositionLocalProvider(LocalContentColor provides colors.onBackground) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(settings) {
+                            awaitEachGesture {
+                                var prevDist = 0f
+                                var currentPct = latestPersistedPct
+                                var zoomed = false
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.size >= 2 && pressed.none { it.isConsumed }) {
+                                        val dist = (pressed[0].position - pressed[1].position).getDistance()
+                                        if (prevDist > 10f && dist > 10f) {
+                                            if (zoomed || abs(dist - prevDist) > 8f) {
+                                                val factor = (dist / prevDist).coerceIn(0.85f, 1.15f)
+                                                currentPct = (currentPct * factor).coerceIn(80f, 180f)
+                                                pinchingPct = currentPct
+                                                zoomBadgePct = currentPct.roundToInt()
+                                                zoomed = true
+                                                pressed.forEach { it.consume() }
+                                                prevDist = dist
+                                            }
+                                        } else {
+                                            prevDist = dist
+                                            if (!zoomed) currentPct = latestPersistedPct
+                                        }
+                                    } else {
+                                        prevDist = 0f
+                                    }
+                                } while (pressed.isNotEmpty())
+                                if (zoomed) {
+                                    val finalPct = currentPct.roundToInt().coerceIn(80, 180)
+                                    settings.set("appearance.text_scale", finalPct)
+                                    pinchingPct = null
+                                    zoomBadgePct = finalPct
+                                }
+                            }
+                        }
+                ) {
+                    content()
+                    AnimatedVisibility(
+                        visible = zoomBadgePct != null,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 12.dp)
+                    ) {
+                        Surface(
+                            color = colors.inverseSurface,
+                            contentColor = colors.inverseOnSurface,
+                            shape = RoundedCornerShape(999.dp),
+                            tonalElevation = 4.dp,
+                            shadowElevation = 4.dp
+                        ) {
+                            Text(
+                                "Text ${zoomBadgePct ?: persistedPct.roundToInt()}%",
+                                style = typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

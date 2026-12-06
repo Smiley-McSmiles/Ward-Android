@@ -732,17 +732,11 @@ fun DisplayMathBlock(
                     Icon(Icons.Filled.ContentCopy, "Copy LaTeX")
                 }
             }
+            val scrollState = rememberScrollState()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(
-                        if (onLongPress != null) {
-                            Modifier.pointerInput(onLongPress) {
-                                detectTapGestures(onLongPress = { onLongPress() })
-                            }
-                        } else Modifier
-                    )
-                    .horizontalScroll(rememberScrollState())
+                    .horizontalScroll(scrollState, enabled = scrollState.maxValue > 0)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
