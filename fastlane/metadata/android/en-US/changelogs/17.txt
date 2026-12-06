@@ -1,0 +1,2 @@
+- Fix Ward PQ one-time prekey reuse by randomly selecting OPKs/PQOPKs and always republishing the PEP bundle after consuming a prekey
+- Wire Ward PQ into Forget Device, Remove Contact, and Trust Device actions
