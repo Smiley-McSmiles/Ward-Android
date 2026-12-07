@@ -206,10 +206,9 @@ fun Message.attachments(): List<ParsedAttachments> {
         val bodyText = body ?: ""
         val aes = Regex("aesgcm://\\S+").find(bodyText)
         if (aes != null) {
-            val url = aes.value
-            val name = bodyText.lineSequence().firstOrNull { it.isNotBlank() && !it.startsWith("aesgcm://") }
-                ?: url.substringAfterLast('/').substringBefore('#')
-            out.add(ParsedAttachments(url, name, guessMime(name), 0, 0, 0))
+            val url = aes.value.trimEnd('.', ',', ';', ':', '!', ')', ']', '}')
+            val (name, mime) = resolveAesgcmNameAndMime(url, bodyText)
+            out.add(ParsedAttachments(url, name, mime, 0, 0, 0))
         }
         val oob = ext("x", Ns.OOB)
         if (oob != null) {
@@ -221,17 +220,36 @@ fun Message.attachments(): List<ParsedAttachments> {
     return out
 }
 
+private fun resolveAesgcmNameAndMime(url: String, body: String): Pair<String, String> {
+    val cleanPath = url.substringAfter("aesgcm://").substringBefore('#').substringBefore('?')
+    val rawFile = cleanPath.substringAfterLast('/')
+    val isEnc = rawFile.endsWith(".enc", ignoreCase = true)
+    // Only treat a body line as the filename when the upload path used legacy `.enc`
+    // (or has no filename); otherwise the body text is the user's caption!
+    val name = if (isEnc || rawFile.isBlank()) {
+        val prevLine = body.substringBefore("aesgcm://").lineSequence()
+            .map { it.trim() }
+            .lastOrNull { it.isNotEmpty() }
+        val stripped = rawFile.removeSuffix(".enc").removeSuffix(".ENC")
+        when {
+            prevLine != null && prevLine.length <= 200 && '.' in prevLine -> prevLine
+            stripped.isNotBlank() -> stripped
+            else -> "file"
+        }
+    } else {
+        rawFile
+    }
+    val mime = guessMime(name).takeUnless { it == "application/octet-stream" }
+        ?: guessMime(rawFile.removeSuffix(".enc").removeSuffix(".ENC"))
+    return name to mime
+}
+
 fun attachmentsFromBody(body: String): List<ParsedAttachments> {
     val out = mutableListOf<ParsedAttachments>()
     val aes = Regex("aesgcm://\\S+").find(body)
     if (aes != null) {
         val url = aes.value.trimEnd('.', ',', ';', ':', '!', ')', ']', '}')
-        val name = body.lineSequence().firstOrNull { it.isNotBlank() && !it.startsWith("aesgcm://") }
-            ?: url.substringAfterLast('/').substringBefore('#')
-        // An encrypted upload may be named file.mp4.enc; use the name in the body first, then the
-        // URL path, so the media player still knows this is a video.
-        val mime = guessMime(name).takeUnless { it == "application/octet-stream" }
-            ?: guessMime(url.substringAfter("aesgcm://").substringBefore('#'))
+        val (name, mime) = resolveAesgcmNameAndMime(url, body)
         return listOf(ParsedAttachments(url, name, mime, 0, 0, 0))
     }
     // Other clients often share media as a plain HTTPS link with no file-sharing extension.
@@ -305,14 +323,13 @@ fun bodyWithoutAttachmentUrls(body: String, attachments: List<ParsedAttachments>
     if (attachments.isEmpty()) return body
     val aes = attachments.firstOrNull { it.url.startsWith("aesgcm://") }
     if (aes != null) {
-        val caption = body.substringBefore("aesgcm://").trim()
-        if (caption.isEmpty()) return ""
-        // Older Ward builds wrote the uploaded file name on its own line above the link. That is
-        // not a caption, so drop it and keep only text the user actually typed.
-        val file = aes.url.substringAfter("aesgcm://").substringBefore('#').substringAfterLast('/')
-        val bare = file.removeSuffix(".enc")
-        return caption.lineSequence()
-            .filterNot { it.trim() == file || it.trim() == bare }
+        val file = aes.url.substringAfter("aesgcm://").substringBefore('#').substringBefore('?').substringAfterLast('/')
+        val bare = file.removeSuffix(".enc").removeSuffix(".ENC")
+        val withoutUrl = body.replace(aes.url, "")
+        return withoutUrl.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filterNot { it == file || it == bare }
             .joinToString("\n").trim()
     }
     var rest = body

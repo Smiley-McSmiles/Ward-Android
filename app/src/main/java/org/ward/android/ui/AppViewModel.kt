@@ -81,19 +81,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun sendFile(uri: Uri) {
+    fun sendFile(uri: Uri, caption: String = "") {
         viewModelScope.launch {
             val chat = activeChatOrLoad() ?: return@launch
-            runCatching { core.sendFile(chat, uri) }
+            runCatching { core.sendFile(chat, uri, caption) }
         }
     }
 
-    /** Upload several picked files in order, so their messages keep the picker's order. */
+    /** Upload several picked files in order, attaching any caption to the first file. */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun sendFiles(uris: List<Uri>) {
+    fun sendFiles(uris: List<Uri>, caption: String = "") {
+        val cap = caption.trim()
         viewModelScope.launch {
             val chat = activeChatOrLoad() ?: return@launch
-            for (uri in uris) runCatching { core.sendFile(chat, uri) }
+            uris.forEachIndexed { idx, uri ->
+                runCatching { core.sendFile(chat, uri, if (idx == 0) cap else "") }
+            }
         }
     }
 

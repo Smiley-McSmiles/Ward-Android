@@ -659,7 +659,7 @@ class WardCore private constructor(val context: Context) {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    suspend fun sendFile(chat: ChatEntity, uri: Uri): MessageEntity? {
+    suspend fun sendFile(chat: ChatEntity, uri: Uri, caption: String = ""): MessageEntity? {
         val session = sessions[chat.accountId] ?: return null
         var name = queryName(uri) ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
         var mime = context.contentResolver.getType(uri) ?: org.ward.android.xmpp.guessMime(name)
@@ -765,9 +765,10 @@ class WardCore private constructor(val context: Context) {
             "url" to "local://${tmp.absolutePath}", "local" to tmp.absolutePath,
             "name" to name, "mime" to mime, "size" to tmp.length(), "pending" to true
         ))
+        val cleanCaption = caption.trim()
         val placeholder = MessageEntity(chatId = chat.id, stanzaId = id, originId = id, msgId = id,
             sender = acc.jid, senderJid = acc.jid, senderName = acc.displayName, direction = 1,
-            timestamp = System.currentTimeMillis(), body = name, kind = "file",
+            timestamp = System.currentTimeMillis(), body = cleanCaption, kind = "file",
             attachmentsJson = gson.toJson(placeholderAttachments), status = 0)
         val localId = dao.insertMessage(placeholder)
         if (localId < 0) return null

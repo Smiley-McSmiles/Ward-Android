@@ -1,2 +1,7 @@
-- Fix Ward PQ one-time prekey reuse by randomly selecting OPKs/PQOPKs and always republishing the PEP bundle after consuming a prekey
-- Wire Ward PQ into Forget Device, Remove Contact, and Trust Device actions
+Ward 1.1.4:
+- Refreshed the encryption UI with a contextual encryption menu, live PEP device refresh, and lock-free Ward PQ checks.
+- Added Repair Ward PQ and Encryption Diagnostics in Settings, plus automatic PQ/OMEMO 2 self-healing and legacy OMEMO decrypt failure logging.
+- Fixed Ward PQ one-time prekey reuse via random OPK/PQOPK selection and PEP bundle republishing, and wired Ward PQ into Forget Device, Remove Contact, and Trust Device actions.
+- Fixed OMEMO 2 incoming replacement sessions falling back to v3.
+- Added global pinch-to-zoom text scaling with persistent zoom and fading indicator badge, fixed DisplayMathBlock swipe-back gestures, and hardened LaTeX math rendering.
+- Attached captions inline with file uploads (with improved aesgcm:// filename/MIME detection) and prevented pending file uploads from being re-sent by outbox flush.

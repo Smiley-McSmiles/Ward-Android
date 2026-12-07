@@ -2041,8 +2041,10 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 // In an encrypted chat the aesgcm link travels inside the OMEMO payload, never in
                 // SFS/OOB metadata. The body must be the bare link: Gajim and other clients only
                 // treat a message as an encrypted file when nothing else is in the body.
-                val sendEntity = if (enc) entity.copy(body = url, attachmentsJson = "[]") else
-                    entity.copy(body = name, attachmentsJson = gson.toJson(listOf(mapOf("url" to url,
+                val caption = entity.body.trim()
+                val wireBody = if (caption.isNotEmpty()) "$caption\n$url" else url
+                val sendEntity = if (enc) entity.copy(body = wireBody, attachmentsJson = "[]") else
+                    entity.copy(body = wireBody, attachmentsJson = gson.toJson(listOf(mapOf("url" to url,
                         "name" to name, "mime" to mime, "size" to size, "encrypted" to encryptedFile))))
                 val sent = if (enc) tryEncrypt(chat, sendEntity) else null
                 val msg = buildBaseMessage(chat, sendEntity, sent)
@@ -2215,7 +2217,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     private suspend fun flushOutbox() {
         val chats = core.dao.chatsNow()
         for (chat in chats) {
-            val msgs = core.dao.messagesNow(chat.id, 500).reversed().filter { it.direction == 1 && it.status == 0 }
+            val msgs = core.dao.messagesNow(chat.id, 500).reversed()
+                .filter { it.direction == 1 && it.status == 0 && it.kind != "file" && !it.attachmentsJson.contains("\"pending\"") }
             for (m in msgs) if (chat.isGroup && rooms[chat.jid]?.isJoined == true || !chat.isGroup) sendChatNow(chat, m)
         }
     }

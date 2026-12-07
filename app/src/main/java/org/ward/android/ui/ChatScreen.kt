@@ -606,9 +606,7 @@ fun ChatScreen(vm: AppViewModel) {
                         editing != null -> { vm.edit(editing!!, text); editing = null }
                         sending.isNotEmpty() -> {
                             pending = emptyList()
-                            // Caption first, then the files, so the order survives the upload.
-                            if (text.isNotBlank()) vm.send(text, replyTo)
-                            vm.sendFiles(sending.map { it.uri })
+                            vm.sendFiles(sending.map { it.uri }, caption = text)
                         }
                         else -> vm.send(text, replyTo)
                     }
