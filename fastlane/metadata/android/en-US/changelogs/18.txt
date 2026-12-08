@@ -1,0 +1,6 @@
+- Fix Ward-to-Ward voice and video call connections across NAT/cellular networks:
+  - Preserve ICE srflx/relay raddr and rport (rel-addr/rel-port) in both Jingle SDP and trickled transport-info candidates
+  - Remove unconditional a=end-of-candidates so trickled ICE candidates are accepted by WebRTC
+  - Wait for XEP-0215 TURN discovery before creating PeerConnection (off the UI thread) with extdisco:1 fallback, and never overwrite server TURN credentials with manual shared secrets
+  - Preserve fmtp, rtcp-fb, extmap, ssrc, ssrc-group, senders, and session-level ICE/DTLS attributes in Jingle SDP; filter non-UDP candidates and include creator/ufrag/pwd in transport-info
+  - Handle JMI finish actions and preserve full peer JIDs on incoming JMI/Jingle stanzas

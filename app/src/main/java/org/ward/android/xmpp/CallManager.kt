@@ -13,6 +13,7 @@ import org.jivesoftware.smack.util.XmlStringBuilder
 import org.jivesoftware.smackx.hints.element.StoreHint
 import org.jivesoftware.smackx.delay.packet.DelayInformation
 import org.webrtc.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.ward.android.WardCore
 import org.ward.android.data.ChatEntity
@@ -54,6 +55,8 @@ class CallManager(private val session: XmppSession) {
     private var gatherScheduled = false
     private var canSendCandidates = false
     private val localCandidates = mutableListOf<IceCandidate>()
+    private val localIce = mutableMapOf<String, Pair<String, String>>()
+    private val remoteMids = mutableListOf<String>()
     private var pendingOfferXml: String? = null
     private val discoveredIceServers = mutableListOf<PeerConnection.IceServer>()
     private val discoveryLock = Object()
@@ -116,20 +119,31 @@ class CallManager(private val session: XmppSession) {
         val state = session.core.call.value ?: return
         if (!state.incoming) return
         setAudioMode(true)
-        if (ensurePeer() == null) {
-            publish(state.copy(phase = "ENDED", error = "Could not start audio"))
-            sendJmi("reject", emptyMap(), id = sid)
-            return
-        }
         answering = true
         publish(state.copy(phase = "CONNECTING", incoming = false))
         armConnectTimeout()
-        // XEP-0353: the caller needs "proceed"; "accept" tells our other devices to stop ringing.
-        sendJmi("proceed", emptyMap(), id = sid)
-        session.connection?.user?.asBareJid()?.toString()?.let { own ->
-            if (own != peerJid) sendJmi("accept", emptyMap(), to = own, id = sid)
+        val answerSid = sid
+        // Run PeerConnection setup off the main thread so XEP-0215 TURN discovery can finish
+        // cleanly without blocking the UI thread.
+        session.core.scope.launch(Dispatchers.IO) {
+            if (sid != answerSid || session.core.call.value?.phase == "ENDED") return@launch
+            if (ensurePeer() == null) {
+                handler.post {
+                    session.core.call.value?.let {
+                        publish(it.copy(phase = "ENDED", error = "Could not start audio"))
+                    }
+                    sendJmi("reject", emptyMap(), id = answerSid)
+                }
+                return@launch
+            }
+            if (sid != answerSid || session.core.call.value?.phase == "ENDED") return@launch
+            // XEP-0353: the caller needs "proceed"; "accept" tells our other devices to stop ringing.
+            sendJmi("proceed", emptyMap(), id = answerSid)
+            session.connection?.user?.asBareJid()?.toString()?.let { own ->
+                if (own != peerJid) sendJmi("accept", emptyMap(), to = own, id = answerSid)
+            }
+            pendingOfferXml?.let { xml -> pendingOfferXml = null; acceptSession(xml) }
         }
-        pendingOfferXml?.let { xml -> pendingOfferXml = null; acceptSession(xml) }
     }
 
     fun reject() {
@@ -232,8 +246,12 @@ class CallManager(private val session: XmppSession) {
     // ================================================================ JMI
     fun onJmi(msg: Message, xml: String) {
         session.core.addXmlLog(session.account.id, true, xml)
-        if (peerJid.isNotBlank() && msg.from?.asEntityBareJidIfPossible()?.toString() == peerJid)
-            peerFullJid = msg.from?.toString() ?: peerFullJid
+        val fromStr = msg.from?.toString()
+        if (peerJid.isNotBlank() && msg.from?.asEntityBareJidIfPossible()?.toString() == peerJid
+            && fromStr != null && fromStr.contains('/')
+        ) {
+            peerFullJid = fromStr
+        }
         val action = msg.extensions.firstOrNull { it.namespace == JingleSdp.NS_JMI }?.elementName
             ?: Regex("<([a-z-]+)[^>]*xmlns=['\\\"]urn:xmpp:jingle-message:0['\\\"]").find(xml)?.groupValues?.get(1)
             ?: Regex("xmlns=['\\\"]urn:xmpp:jingle-message:0['\\\"]").find(xml)?.let { "unknown" } ?: return
@@ -264,7 +282,7 @@ class CallManager(private val session: XmppSession) {
             }
             "reject" -> remoteEnded("Call declined")
             "busy" -> remoteEnded("The other side is busy")
-            "retract" -> remoteEnded("Call ended")
+            "retract", "finish" -> remoteEnded("Call ended")
         }
     }
 
@@ -324,6 +342,12 @@ class CallManager(private val session: XmppSession) {
             } else return
         }
         if (sessionId != sid) return
+        val iqFrom = iq.from?.toString()
+        if (iqFrom != null && iqFrom.contains('/') &&
+            iq.from?.asEntityBareJidIfPossible()?.toString() == peerJid
+        ) {
+            peerFullJid = iqFrom
+        }
         when (action) {
             "session-initiate" -> {
                 if (!isCaller && !answering && session.core.call.value?.phase == "INCOMING") {
@@ -335,6 +359,7 @@ class CallManager(private val session: XmppSession) {
                     session.core.addXmlLog(session.account.id, true, "Jingle: could not parse session-accept SDP")
                     return
                 }
+                recordRemoteMids(sdp)
                 peer?.setRemoteDescription(object : SimpleSdpObserver("remote", ::fail) {
                     override fun onSetSuccess() {
                         synchronized(candidateLock) { remoteSet = true }
@@ -344,6 +369,25 @@ class CallManager(private val session: XmppSession) {
             }
             "transport-info" -> addCandidates(xml)
             "session-terminate" -> remoteEnded()
+        }
+    }
+
+    private fun recordRemoteMids(sdp: String) {
+        val mids = sdp.replace("\r\n", "\n").split('\n')
+            .filter { it.startsWith("a=mid:") }
+            .map { it.removePrefix("a=mid:").trim() }
+            .filter { it.isNotEmpty() }
+        synchronized(candidateLock) {
+            remoteMids.clear()
+            remoteMids.addAll(mids)
+        }
+    }
+
+    private fun recordLocalIce(sdp: String) {
+        val parsed = JingleSdp.extractLocalIce(sdp)
+        synchronized(candidateLock) {
+            localIce.clear()
+            localIce.putAll(parsed)
         }
     }
 
@@ -357,6 +401,7 @@ class CallManager(private val session: XmppSession) {
         synchronized(candidateLock) { remoteSet = false }
         pc.createOffer(object : SimpleSdpObserver("offer", ::fail) {
             override fun onCreateSuccess(sdp: SessionDescription) {
+                recordLocalIce(sdp.description)
                 pc.setLocalDescription(object : SimpleSdpObserver("local-offer", ::fail) {
                     override fun onSetSuccess() { scheduleInitialJingle("session-initiate", sdp.type) }
                 }, sdp)
@@ -375,6 +420,7 @@ class CallManager(private val session: XmppSession) {
             fail("Could not start the call")
             return
         }
+        recordRemoteMids(sdp)
         answering = true
         pc.setRemoteDescription(object : SimpleSdpObserver("remote-offer", ::fail) {
             override fun onSetSuccess() {
@@ -382,6 +428,7 @@ class CallManager(private val session: XmppSession) {
                 flushCandidates()
                 pc.createAnswer(object : SimpleSdpObserver("answer", ::fail) {
                     override fun onCreateSuccess(answer: SessionDescription) {
+                        recordLocalIce(answer.description)
                         pc.setLocalDescription(object : SimpleSdpObserver("local-answer", ::fail) {
                             override fun onSetSuccess() { scheduleInitialJingle("session-accept", answer.type) }
                         }, answer)
@@ -447,16 +494,34 @@ class CallManager(private val session: XmppSession) {
         for (ci in 0 until contents.length) {
             val content = contents.item(ci) as org.w3c.dom.Element
             val mid = content.getAttribute("name").ifBlank { "0" }
+            val mlineIdx = synchronized(candidateLock) {
+                remoteMids.indexOf(mid).takeIf { it >= 0 } ?: 0
+            }
             val candidates = content.getElementsByTagNameNS(JingleSdp.NS_ICE, "candidate")
             for (i in 0 until candidates.length) {
                 val e = candidates.item(i) as org.w3c.dom.Element
+                val ip = e.getAttribute("ip")
+                val port = e.getAttribute("port").toIntOrNull() ?: 0
+                if (ip.isBlank() || port <= 0) continue
                 val kind = e.getAttribute("type").ifBlank { "host" }
                 synchronized(receivedCandidateTypes) {
                     if (receivedCandidateTypes.add(kind)) {
                         session.core.addXmlLog(session.account.id, true, "Received ICE candidate: $kind")
                     }
                 }
-                val c = IceCandidate(mid, 0, "candidate:${e.getAttribute("foundation")} ${e.getAttribute("component").ifBlank { "1" }} ${e.getAttribute("protocol").ifBlank { "udp" }} ${e.getAttribute("priority")} ${e.getAttribute("ip")} ${e.getAttribute("port")} typ $kind")
+                val parsed = JingleCandidate(
+                    foundation = e.getAttribute("foundation"),
+                    component = e.getAttribute("component").toIntOrNull() ?: 1,
+                    ip = ip,
+                    port = port,
+                    priority = e.getAttribute("priority").toLongOrNull() ?: 0,
+                    type = kind,
+                    protocol = e.getAttribute("protocol").ifBlank { "udp" }.lowercase(),
+                    relAddr = e.getAttribute("rel-addr"),
+                    relPort = e.getAttribute("rel-port").toIntOrNull() ?: 0,
+                    generation = e.getAttribute("generation").toIntOrNull() ?: 0
+                )
+                val c = IceCandidate(mid, mlineIdx, JingleSdp.candidateToSdp(parsed))
                 val ready = synchronized(candidateLock) {
                     if (remoteSet) true else { pendingCandidates.add(c); false }
                 }
@@ -466,12 +531,22 @@ class CallManager(private val session: XmppSession) {
     }
 
     private fun sendCandidate(candidate: IceCandidate) {
-        val c = candidate.sdp ?: return
-        val parts = c.removePrefix("candidate:").split(' ')
-        if (parts.size < 8) return
-        val content = candidate.sdpMid?.toString() ?: "0"
+        val raw = candidate.sdp ?: return
+        val parsed = JingleSdp.parseCandidateSdp(raw) ?: return
+        // XEP-0176 ice-udp:1 carries UDP candidates only.
+        if (!parsed.protocol.equals("udp", ignoreCase = true)) return
+        val content = candidate.sdpMid?.toString()?.ifBlank { "0" } ?: "0"
+        val (ufrag, pwd) = synchronized(candidateLock) {
+            localIce[content] ?: localIce.values.firstOrNull() ?: ("" to "")
+        }
+        val iceAttrs = if (ufrag.isNotBlank() && pwd.isNotBlank()) {
+            " ufrag='${esc(ufrag)}' pwd='${esc(pwd)}'"
+        } else {
+            ""
+        }
         val xml = "<jingle xmlns='${JingleSdp.NS_JINGLE}' action='transport-info' sid='${esc(sid)}' initiator='${esc(initiatorJid)}'>" +
-            "<content name='${esc(content)}'><transport xmlns='${JingleSdp.NS_ICE}'><candidate component='${esc(parts[1])}' foundation='${esc(parts[0])}' generation='0' id='${esc(parts[0])}${esc(parts[1])}' ip='${esc(parts[4])}' network='0' port='${esc(parts[5])}' priority='${esc(parts[3])}' protocol='${esc(parts[2])}' type='${esc(parts[7])}'/></transport></content></jingle>"
+            "<content creator='initiator' name='${esc(content)}'><transport xmlns='${JingleSdp.NS_ICE}'$iceAttrs>" +
+            "${JingleSdp.candidateToXml(parsed)}</transport></content></jingle>"
         sendJingleRaw("transport-info", xml)
     }
 
@@ -531,24 +606,30 @@ class CallManager(private val session: XmppSession) {
         val conn = session.connection ?: run { markDiscoveryDone(); return }
         try {
             ExternalServicesIq.register()
-            val iq = ExternalServicesIq()
-            iq.type = IQ.Type.get
-            iq.to = conn.xmppServiceDomain
-            session.core.scope.launch {
+            session.core.scope.launch(Dispatchers.IO) {
                 try {
-                    val response: IQ = conn.sendIqRequestAndWaitForResponse(iq)
-                    val payload = (response as? ExternalServicesIq)?.rawXml
-                        ?: response.extensions.firstOrNull { it.namespace == ExternalServicesIq.NS }
-                            ?.toXML(XmlEnvironment.EMPTY)?.toString()
-                        ?: response.toXML(XmlEnvironment.EMPTY).toString()
-                    val parsed = parseExternalServices(payload)
+                    var parsed: List<PeerConnection.IceServer> = emptyList()
+                    for (ns in listOf(ExternalServicesIq.NS, ExternalServicesIq.NS_V1)) {
+                        try {
+                            val iq = ExternalServicesIq("", ns)
+                            iq.type = IQ.Type.get
+                            iq.to = conn.xmppServiceDomain
+                            val response: IQ = conn.sendIqRequestAndWaitForResponse(iq)
+                            val payload = (response as? ExternalServicesIq)?.rawXml
+                                ?: response.extensions.firstOrNull { it.namespace == ns }
+                                    ?.toXML(XmlEnvironment.EMPTY)?.toString()
+                                ?: response.toXML(XmlEnvironment.EMPTY).toString()
+                            parsed = parseExternalServices(payload, ns)
+                            if (parsed.isNotEmpty()) break
+                        } catch (e: Exception) {
+                            session.core.addXmlLog(session.account.id, true, "XEP-0215 ($ns) failed: ${e.message}")
+                        }
+                    }
                     synchronized(discoveredIceServers) {
                         discoveredIceServers.clear()
                         discoveredIceServers.addAll(parsed)
                     }
                     session.core.addXmlLog(session.account.id, true, "XEP-0215: ${parsed.size} ICE server(s)")
-                } catch (e: Exception) {
-                    session.core.addXmlLog(session.account.id, true, "XEP-0215 discovery failed: ${e.message}")
                 } finally {
                     markDiscoveryDone()
                 }
@@ -572,18 +653,22 @@ class CallManager(private val session: XmppSession) {
         }
     }
 
-    private fun parseExternalServices(xml: String): List<PeerConnection.IceServer> {
+    private fun parseExternalServices(xml: String, ns: String = ExternalServicesIq.NS): List<PeerConnection.IceServer> {
         val doc = safeXmlDoc(xml) ?: return emptyList()
         val out = mutableListOf<PeerConnection.IceServer>()
-        val services = doc.getElementsByTagNameNS(ExternalServicesIq.NS, "service")
+        var services = doc.getElementsByTagNameNS(ns, "service")
+        if (services.length == 0) {
+            services = doc.getElementsByTagName("service")
+        }
         for (i in 0 until services.length) {
             val e = services.item(i) as? org.w3c.dom.Element ?: continue
             val type = e.getAttribute("type").lowercase()
             if (type != "stun" && type != "turn" && type != "turns") continue
             val host = e.getAttribute("host")
             if (host.isBlank()) continue
-            val port = e.getAttribute("port").ifBlank { "3478" }
-            val transport = e.getAttribute("transport").ifBlank { "udp" }
+            val defaultPort = if (type == "turns") "5349" else "3478"
+            val port = e.getAttribute("port").ifBlank { defaultPort }
+            val transport = e.getAttribute("transport").ifBlank { if (type == "turns") "tls" else "udp" }.lowercase()
             val scheme = if (type == "turns" || transport == "tls") "turns" else type
             val query = if (type == "turn" || type == "turns") "?transport=${if (type == "turns" || transport == "tls") "tcp" else transport}" else ""
             val url = "$scheme:$host:$port$query"
@@ -592,11 +677,16 @@ class CallManager(private val session: XmppSession) {
             val secret = e.getAttribute("secret")
             val b = PeerConnection.IceServer.builder(url)
             if (type == "turn" || type == "turns") {
-                val (u, p) = turnCredential(
-                    user.ifBlank { session.core.settings.string("calls.turn_user") },
-                    pass.ifBlank { session.core.settings.string("calls.turn_password") },
-                    secret.ifBlank { session.core.settings.string("calls.turn_secret") }
-                )
+                val (u, p) = if (user.isNotBlank() && pass.isNotBlank()) {
+                    // Server already provided ready-to-use XEP-0215 credentials; do NOT overwrite with manual secret!
+                    user to pass
+                } else {
+                    turnCredential(
+                        user.ifBlank { session.core.settings.string("calls.turn_user") },
+                        pass.ifBlank { session.core.settings.string("calls.turn_password") },
+                        secret.ifBlank { session.core.settings.string("calls.turn_secret") }
+                    )
+                }
                 if (u.isNotBlank()) b.setUsername(u)
                 if (p.isNotBlank()) b.setPassword(p)
             }
@@ -651,9 +741,11 @@ class CallManager(private val session: XmppSession) {
     private fun ensurePeer(): PeerConnection? {
         peer?.let { return it }
         val f = factory ?: return null
-        if (session.core.settings.bool("calls.relay_only")) {
+        if (session.core.settings.bool("calls.discover") || session.core.settings.bool("calls.relay_only")) {
             discoverTurnServices()
-            awaitDiscovery(2500)
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                awaitDiscovery(2500)
+            }
         }
         val servers = mutableListOf<PeerConnection.IceServer>()
         synchronized(discoveredIceServers) { servers.addAll(discoveredIceServers) }
@@ -841,6 +933,8 @@ class CallManager(private val session: XmppSession) {
         synchronized(candidateLock) {
             pendingCandidates.clear()
             localCandidates.clear()
+            localIce.clear()
+            remoteMids.clear()
             remoteSet = false
             canSendCandidates = false
         }
@@ -891,7 +985,7 @@ class CallManager(private val session: XmppSession) {
         val element = msg.extensions.firstOrNull { it.namespace == JingleSdp.NS_JMI } as? StandardExtensionElement
         element?.getAttributeValue("id")?.let { return it }
         // Fallback: read the id from the JMI action element, never from the enclosing <message id>.
-        return Regex("<(?:propose|ringing|proceed|accept|reject|retract|busy)\\b[^>]*\\bid=['\"]([^'\"]+)['\"]")
+        return Regex("<(?:propose|ringing|proceed|accept|reject|retract|busy|finish)\\b[^>]*\\bid=['\"]([^'\"]+)['\"]")
             .find(xml)?.groupValues?.get(1)
     }
 

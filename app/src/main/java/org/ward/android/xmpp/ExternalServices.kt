@@ -8,12 +8,14 @@ import org.jivesoftware.smack.util.PacketParserUtils
 import org.jivesoftware.smack.xml.XmlPullParser
 
 /**
- * XEP-0215 external service discovery. Smack has no manager for this, and its generic IQ
- * parser turns the <services> payload into an UnparsedIQ, so keep the element as raw XML.
+ * XEP-0215 external service discovery (supports both extdisco:2 and extdisco:1).
+ * Smack has no manager for this, and its generic IQ parser turns the <services> payload
+ * into an UnparsedIQ, so keep the element as raw XML.
  */
-class ExternalServicesIq(private val raw: String = "") : IQ("services", NS) {
+class ExternalServicesIq(private val raw: String = "", ns: String = NS) : IQ("services", ns) {
     companion object {
         const val NS = "urn:xmpp:extdisco:2"
+        const val NS_V1 = "urn:xmpp:extdisco:1"
 
         @Volatile private var registered = false
 
@@ -21,12 +23,14 @@ class ExternalServicesIq(private val raw: String = "") : IQ("services", NS) {
             if (registered) return
             synchronized(ExternalServicesIq::class.java) {
                 if (registered) return
-                ProviderManager.removeIQProvider("services", NS)
-                ProviderManager.addIQProvider("services", NS, object : IQProvider<ExternalServicesIq>() {
-                    override fun parse(parser: XmlPullParser, initialDepth: Int, xmlEnvironment: XmlEnvironment): ExternalServicesIq {
-                        return ExternalServicesIq(PacketParserUtils.parseElement(parser).toString())
-                    }
-                })
+                for (ns in listOf(NS, NS_V1)) {
+                    ProviderManager.removeIQProvider("services", ns)
+                    ProviderManager.addIQProvider("services", ns, object : IQProvider<ExternalServicesIq>() {
+                        override fun parse(parser: XmlPullParser, initialDepth: Int, xmlEnvironment: XmlEnvironment): ExternalServicesIq {
+                            return ExternalServicesIq(PacketParserUtils.parseElement(parser).toString(), ns)
+                        }
+                    })
+                }
                 registered = true
             }
         }
