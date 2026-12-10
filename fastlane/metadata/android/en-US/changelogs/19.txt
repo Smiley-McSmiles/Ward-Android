@@ -1,0 +1,2 @@
+- Fix startup crash (StackOverflowError) when rendering messages containing bracketed text with non-URL schemes such as [label](value).
+- Fix startup freeze (ANR) on the crash screen by bounding crash log writes and reads so huge stack traces never lock up the UI.

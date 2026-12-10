@@ -590,7 +590,14 @@ internal fun inline(text: String, color: Color, linkColor: Color): AnnotatedStri
 private fun merge(base: SpanStyle?, style: SpanStyle): SpanStyle =
     base?.merge(style) ?: style
 
-private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyle?, color: Color, linkColor: Color) {
+private fun appendInline(
+    b: AnnotatedString.Builder,
+    src: String,
+    base: SpanStyle?,
+    color: Color,
+    linkColor: Color,
+    depth: Int = 0,
+) {
     val codeStyle = SpanStyle(fontFamily = FontFamily.Monospace, background = color.copy(alpha = 0.08f))
     val bold = SpanStyle(fontWeight = FontWeight.Bold)
     val italic = SpanStyle(fontStyle = FontStyle.Italic)
@@ -600,6 +607,10 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
         val start = b.length
         b.append(text)
         if (style != null) b.addStyle(style, start, b.length)
+    }
+    if (depth >= 16) {
+        append(src, base)
+        return
     }
     var i = 0
     while (i < src.length) {
@@ -666,13 +677,19 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
                         url.startsWith("mailto:", ignoreCase = true)
                     val start = b.length
                     if (allowed) {
-                        appendInline(b, label, merge(base, SpanStyle(color = linkColor,
-                            textDecoration = TextDecoration.Underline)), color, linkColor)
+                        appendInline(
+                            b,
+                            label,
+                            merge(base, SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
+                            color,
+                            linkColor,
+                            depth + 1,
+                        )
                         b.addStringAnnotation("URL", url, start, b.length)
-                    } else {
-                        appendInline(b, src.substring(i, end + 1), base, color, linkColor)
+                        i = end + 1; continue
                     }
-                    i = end + 1; continue
+                    // Disallowed scheme or plain bracketed text like [foo](bar): fall through
+                    // and emit '[' literally so parsing advances without recursing on the same slice.
                 }
             }
         }
@@ -689,7 +706,7 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
         if (src.startsWith("***", i)) {
             val end = src.indexOf("***", i + 3)
             if (end > i + 3) {
-                appendInline(b, src.substring(i + 3, end), merge(merge(base, bold), italic), color, linkColor)
+                appendInline(b, src.substring(i + 3, end), merge(merge(base, bold), italic), color, linkColor, depth + 1)
                 i = end + 3; continue
             }
         }
@@ -697,14 +714,14 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
             val delim = src.substring(i, i + 2)
             val end = src.indexOf(delim, i + 2)
             if (end > i + 2) {
-                appendInline(b, src.substring(i + 2, end), merge(base, bold), color, linkColor)
+                appendInline(b, src.substring(i + 2, end), merge(base, bold), color, linkColor, depth + 1)
                 i = end + 2; continue
             }
         }
         if (src.startsWith("~~", i)) {
             val end = src.indexOf("~~", i + 2)
             if (end > i + 2) {
-                appendInline(b, src.substring(i + 2, end), merge(base, strike), color, linkColor)
+                appendInline(b, src.substring(i + 2, end), merge(base, strike), color, linkColor, depth + 1)
                 i = end + 2; continue
             }
         }
@@ -715,7 +732,7 @@ private fun appendInline(b: AnnotatedString.Builder, src: String, base: SpanStyl
             // Underscores inside words (foo_bar_baz) are not emphasis.
             val wordBoundary = c != '_' || (!prev.isLetterOrDigit() && !next.isLetterOrDigit())
             if (end > i + 1 && wordBoundary) {
-                appendInline(b, src.substring(i + 1, end), merge(base, italic), color, linkColor)
+                appendInline(b, src.substring(i + 1, end), merge(base, italic), color, linkColor, depth + 1)
                 i = end + 1; continue
             }
         }
