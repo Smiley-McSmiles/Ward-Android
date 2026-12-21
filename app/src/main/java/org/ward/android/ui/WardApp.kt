@@ -140,10 +140,16 @@ fun WardApp(vm: AppViewModel) {
     val pendingJid by MainActivity.pendingJid.collectAsState()
     LaunchedEffect(pendingChatId, pendingJid, accounts.size, unlocked) {
         if (!unlocked) return@LaunchedEffect
-        val account = accounts.firstOrNull() ?: return@LaunchedEffect
         val jid = pendingJid
         if (jid != null) {
-            vm.openChat(account.id, jid)
+            val isMatrixTarget = jid.startsWith("@") || jid.startsWith("!") || jid.startsWith("#") || jid.contains("matrix.to")
+            val account = if (isMatrixTarget) {
+                accounts.firstOrNull { it.isMatrix }
+            } else {
+                accounts.firstOrNull { !it.isMatrix }
+            } ?: return@LaunchedEffect
+            val type = if (jid.startsWith("!") || jid.startsWith("#")) "groupchat" else "chat"
+            vm.openChat(account.id, jid, type)
             MainActivity.pendingJid.value = null
         } else {
             val id = pendingChatId ?: return@LaunchedEffect
@@ -181,6 +187,38 @@ fun WardApp(vm: AppViewModel) {
         UpdateAvailableDialog(info) {
             vm.settings.skipUpdateVersion(info.version)
             update = null
+        }
+    }
+    // Global incoming cross-device Matrix verification popup (e.g. Element X requesting verification)
+    if (unlocked) {
+        val statesMap by vm.states.collectAsState()
+        val matrixSessions = remember(accounts, statesMap) {
+            accounts.filter { it.isMatrix }.mapNotNull { vm.core.matrixSession(it.id) }
+        }
+        var activeIncomingTx by remember { mutableStateOf<String?>(null) }
+        var dismissedIncomingTx by remember { mutableStateOf<String?>(null) }
+        for (mxSess in matrixSessions) {
+            val sas by mxSess.sasState.collectAsState()
+            val cur = sas
+            if (cur != null && cur.phase == "INCOMING_REQUEST" && cur.transactionId != dismissedIncomingTx) {
+                LaunchedEffect(cur.transactionId) {
+                    activeIncomingTx = cur.transactionId
+                }
+            }
+            if (cur != null && cur.transactionId.isNotBlank() &&
+                (cur.transactionId == activeIncomingTx || (cur.phase == "INCOMING_REQUEST" && cur.transactionId != dismissedIncomingTx))
+            ) {
+                MatrixVerifySheet(
+                    session = mxSess,
+                    userId = cur.userId,
+                    deviceId = cur.deviceId,
+                    onDismiss = {
+                        dismissedIncomingTx = cur.transactionId
+                        activeIncomingTx = null
+                    }
+                )
+                break
+            }
         }
     }
 }

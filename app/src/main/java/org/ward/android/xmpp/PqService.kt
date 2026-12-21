@@ -181,6 +181,27 @@ class PqService(
         saveDisk()
     }
 
+    fun removeOwnDevice(targetDeviceId: Long): Boolean = synchronized(lock) {
+        if (targetDeviceId == deviceId) return false
+        val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))
+        val existing = fetchDevicesFromServer(account.jid)
+        val remaining = (existing.filter { it != targetDeviceId } + deviceId).distinct()
+        val labels = disk.deviceLabels[account.jid].orEmpty() - targetDeviceId
+        val publishedOk = runCatching {
+            publishPepItem(mgr, DEVICES, "current", buildDeviceListXml(remaining, labels))
+            true
+        }.getOrDefault(false)
+        if (!publishedOk) return false
+        runCatching { mgr.deleteNode("$BUNDLES$targetDeviceId") }
+        disk.deviceLists[account.jid] = remaining
+        peerDeviceLists[account.jid] = remaining
+        disk.deviceLabels[account.jid] = labels
+        disk.sessions.remove("${account.jid}:$targetDeviceId")
+        lastSelfHeal.remove("${account.jid}:$targetDeviceId")
+        saveDisk()
+        true
+    }
+
     fun publish(): Boolean = synchronized(lock) {
         val id = disk.identity ?: return false
         val mgr = PubSubManager.getInstanceFor(conn, org.jxmpp.jid.impl.JidCreate.bareFrom(account.jid))

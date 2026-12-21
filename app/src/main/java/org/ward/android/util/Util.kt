@@ -6,8 +6,10 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import javax.crypto.Cipher
@@ -17,14 +19,58 @@ import javax.crypto.spec.GCMParameterSpec
 
 object JidUtil {
     fun bare(jid: String): String {
-        var s = jid.trim().removePrefix("xmpp:")
+        var s = jid.trim()
+        val isMatrixUri = s.startsWith("matrix:", ignoreCase = true) ||
+            s.startsWith("https://matrix.to/#/", ignoreCase = true)
+        s = s.removePrefix("xmpp:")
+            .removePrefix("matrix:")
+            .removePrefix("https://matrix.to/#/")
+            .removePrefix("/")
+        if (isMatrixUri) {
+            s = s.substringBefore('?')
+            if ('%' in s) {
+                s = runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+            }
+            s = when {
+                s.startsWith("u/") -> "@" + s.removePrefix("u/").substringBefore('/')
+                s.startsWith("r/") -> "#" + s.removePrefix("r/").substringBefore('/')
+                s.startsWith("roomid/") -> "!" + s.removePrefix("roomid/").substringBefore('/')
+                else -> s.substringBefore('/')
+            }
+        }
+        if (s.startsWith("!")) {
+            // Matrix room IDs (!opaqueCaseSensitiveId:domain) are case-sensitive!
+            return s.substringBefore('?')
+        }
+        if (s.startsWith("@") || s.startsWith("#")) {
+            return s.substringBefore('?').lowercase(Locale.ROOT)
+        }
         s = s.substringBefore('/').substringBefore('?')
         return s.lowercase(Locale.ROOT)
     }
-    fun domain(jid: String): String = bare(jid).substringAfter('@', bare(jid))
-    fun localpart(jid: String): String = bare(jid).substringBefore('@')
+    fun domain(jid: String): String {
+        val b = bare(jid)
+        return if (b.startsWith("@") || b.startsWith("!") || b.startsWith("#")) {
+            b.substringAfter(':', b)
+        } else {
+            b.substringAfter('@', b)
+        }
+    }
+    fun localpart(jid: String): String {
+        val b = bare(jid)
+        return when {
+            b.startsWith("@") -> b.removePrefix("@").substringBefore(':')
+            b.startsWith("#") -> b.removePrefix("#").substringBefore(':')
+            b.startsWith("!") -> b
+            else -> b.substringBefore('@')
+        }
+    }
     fun valid(jid: String): Boolean {
         val b = bare(jid)
+        if (b.startsWith("@")) {
+            val colon = b.indexOf(':')
+            return colon > 1 && colon < b.length - 1 && !b.any { it.isWhitespace() }
+        }
         val at = b.indexOf('@')
         return at > 0 && at < b.length - 1 && b.substringAfter('@').contains('.') && !b.any { it.isWhitespace() }
     }
@@ -43,7 +89,10 @@ object Colors {
         return palette[idx.coerceIn(0, palette.size - 1)]
     }
     fun initials(name: String): String {
-        val words = name.replace("@", " ").replace(".", " ").replace("_", " ").split(' ').filter { it.isNotBlank() }
+        val clean = name.trim().trimStart('@', '#', '!')
+        val words = clean.replace("@", " ").replace("#", " ").replace("!", " ")
+            .replace(":", " ").replace(".", " ").replace("_", " ")
+            .split(' ').filter { it.isNotBlank() }
         return when {
             words.isEmpty() -> "?"
             words.size == 1 -> words[0].take(1).uppercase()
@@ -54,6 +103,14 @@ object Colors {
 }
 
 object TimeUtil {
+    private val fmt12 = DateTimeFormatter.ofPattern("h:mm a")
+    private val fmt12Sec = DateTimeFormatter.ofPattern("h:mm:ss a")
+    private val fmt24 = DateTimeFormatter.ofPattern("HH:mm")
+    private val fmt24Sec = DateTimeFormatter.ofPattern("HH:mm:ss")
+    private val fmtFullDay = DateTimeFormatter.ofPattern("d MMMM yyyy")
+    private val fmtWeekday = DateTimeFormatter.ofPattern("EEE")
+    private val fmtShortDate = DateTimeFormatter.ofPattern("d MMM")
+
     /** Resolve the "system", 12-hour or 24-hour preference into a concrete clock style. */
     fun twelveHour(context: Context, setting: String): Boolean = when (setting) {
         "12" -> true
@@ -61,39 +118,55 @@ object TimeUtil {
         else -> !android.text.format.DateFormat.is24HourFormat(context)
     }
 
+    private fun localDateTime(ts: Long) =
+        Instant.ofEpochMilli(ts.coerceAtLeast(0L)).atZone(ZoneId.systemDefault()).toLocalDateTime()
+
+    private fun localDate(ts: Long): LocalDate =
+        Instant.ofEpochMilli(ts.coerceAtLeast(0L)).atZone(ZoneId.systemDefault()).toLocalDate()
+
+    fun sameDay(ts1: Long, ts2: Long): Boolean {
+        if (ts1 <= 0L || ts2 <= 0L) return ts1 == ts2
+        return localDate(ts1) == localDate(ts2)
+    }
+
     fun clock(ts: Long, seconds: Boolean = false, twelveHour: Boolean? = null): String {
         val is12 = twelveHour ?: false
-        val fmt = if (is12) (if (seconds) "h:mm:ss a" else "h:mm a") else (if (seconds) "HH:mm:ss" else "HH:mm")
-        return SimpleDateFormat(fmt, Locale.getDefault()).format(Date(ts))
+        val fmt = if (is12) (if (seconds) fmt12Sec else fmt12) else (if (seconds) fmt24Sec else fmt24)
+        return fmt.withLocale(Locale.getDefault()).format(localDateTime(ts))
     }
+
     fun day(ts: Long): String {
-        val now = System.currentTimeMillis()
-        val d = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(ts))
-        val today = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(now))
-        val yesterday = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(now - 86_400_000))
+        if (ts <= 0L) return ""
+        val d = localDate(ts)
+        val today = LocalDate.now(ZoneId.systemDefault())
         return when (d) {
-            today -> "Today"; yesterday -> "Yesterday"
-            else -> SimpleDateFormat("d MMMM yyyy", Locale.getDefault()).format(Date(ts))
+            today -> "Today"
+            today.minusDays(1) -> "Yesterday"
+            else -> fmtFullDay.withLocale(Locale.getDefault()).format(d)
         }
     }
+
     fun relative(ts: Long): String {
-        if (ts <= 0) return ""
+        if (ts <= 0L) return ""
         val diff = System.currentTimeMillis() - ts
         return when {
             diff < 60_000 -> "just now"
             diff < 3_600_000 -> "${diff / 60_000} min ago"
             diff < 86_400_000 -> "${diff / 3_600_000} h ago"
             diff < 7 * 86_400_000L -> "${diff / 86_400_000} d ago"
-            else -> SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ts))
+            else -> fmtShortDate.withLocale(Locale.getDefault()).format(localDate(ts))
         }
     }
+
     fun listStamp(ts: Long, seconds: Boolean = false, twelveHour: Boolean? = null): String {
+        if (ts <= 0L) return ""
         val now = System.currentTimeMillis()
+        val d = localDate(ts)
+        val today = LocalDate.now(ZoneId.systemDefault())
         return when {
-            now - ts < 86_400_000 && SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(ts)) ==
-                SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(now)) -> clock(ts, seconds, twelveHour)
-            now - ts < 7 * 86_400_000L -> SimpleDateFormat("EEE", Locale.getDefault()).format(Date(ts))
-            else -> SimpleDateFormat("d MMM", Locale.getDefault()).format(Date(ts))
+            d == today && now - ts < 86_400_000 -> clock(ts, seconds, twelveHour)
+            now - ts < 7 * 86_400_000L -> fmtWeekday.withLocale(Locale.getDefault()).format(d)
+            else -> fmtShortDate.withLocale(Locale.getDefault()).format(d)
         }
     }
 }

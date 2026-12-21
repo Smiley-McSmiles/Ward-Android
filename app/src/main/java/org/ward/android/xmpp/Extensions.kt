@@ -162,7 +162,7 @@ fun Message.addMarkable() = addExtension(RawExtension("markable", Ns.MARKERS,
 fun Message.addEmojiEncryption(namespace: String, name: String) = addExtension(RawExtension("encryption", Ns.EME,
     "<encryption xmlns='${Ns.EME}' namespace='${esc(namespace)}' name='${esc(name)}'/>"))
 
-fun Message.addFileSharing(url: String, name: String, mime: String, size: Long, encrypted: Boolean = false,
+fun Message.addFileSharing(url: String, name: String, mime: String, size: Long,
                            width: Int = 0, height: Int = 0, thumbnailB64: String = "", sha256: String = "") {
     val f = StringBuilder()
     f.append("<file-sharing xmlns='${Ns.SFS}' disposition='inline'>")
@@ -180,7 +180,6 @@ fun Message.addFileSharing(url: String, name: String, mime: String, size: Long, 
     addExtension(RawExtension("file-sharing", Ns.SFS, f.toString()))
     // OOB for older clients
     addExtension(RawExtension("x", Ns.OOB, "<x xmlns='${Ns.OOB}'><url>${esc(url)}</url><desc>${esc(name)}</desc></x>"))
-    if (encrypted) addEmojiEncryption("urn:xmpp:omemo:2", "OMEMO")
 }
 
 data class ParsedAttachments(val url: String, val name: String, val mime: String, val size: Long,
@@ -374,7 +373,7 @@ fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addEmojiEncryption(namespace:
     addExtension(RawExtension("encryption", Ns.EME,
         "<encryption xmlns='${Ns.EME}' namespace='${esc(namespace)}' name='${esc(name)}'/>"))
 fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addFileSharing(url: String, name: String, mime: String, size: Long,
-        encrypted: Boolean = false, width: Int = 0, height: Int = 0, thumbnailB64: String = "", sha256: String = "") {
+        width: Int = 0, height: Int = 0, thumbnailB64: String = "", sha256: String = "") {
     val f = StringBuilder()
     f.append("<file-sharing xmlns='${Ns.SFS}' disposition='inline'>")
     f.append("<file xmlns='${Ns.FILE}'>")
@@ -387,6 +386,4 @@ fun org.jivesoftware.smack.packet.StanzaBuilder<*>.addFileSharing(url: String, n
     f.append("</file><sources><url-data xmlns='http://jabber.org/protocol/url-data' target='${esc(url)}'/></sources></file-sharing>")
     addExtension(RawExtension("file-sharing", Ns.SFS, f.toString()))
     addExtension(RawExtension("x", Ns.OOB, "<x xmlns='${Ns.OOB}'><url>${esc(url)}</url><desc>${esc(name)}</desc></x>"))
-    if (encrypted) addEmojiEncryption("urn:xmpp:omemo:2", "OMEMO")
-    return
 }

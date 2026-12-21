@@ -1,0 +1,7 @@
+- Full Matrix protocol support via the shared Rust `ward-matrix-jni` (`ward-matrix` + `vodozemac`) engine, running XMPP and Matrix accounts side-by-side.
+- Matrix Olm/Megolm E2EE, Cross-Signing, SSSS Recovery Key & encrypted Key Backup, SAS Emoji & QR verification, and unverified login alerts.
+- Element feature parity: Groups & Spaces, Threads, Polls, Pinned Messages, Power Levels, Location & Stickers, Link Previews, Matrix Server Administration, and custom per-account colors.
+- Matrix VoIP v1 (1:1) & MatrixRTC / LiveKit SFU group calls, plus UnifiedPush support.
+- Durable OIDC/MAS (MSC3861) rotating refresh-token persistence and in-place "Sign in again" re-authentication (preserving E2EE keys & chats).
+- SQL-level 60-message sliding window with Room v9 composite index, transaction-batched sync/backfill, and chronological timestamp/ordering fixes for large Matrix chats.
+- Streaming `aesgcm://` decryption for 100+ MB files, dark-mode CrashScreen with Copy All & Export `.log`, and fail-closed `sendEdit()` fix.

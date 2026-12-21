@@ -13,7 +13,12 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,7 +30,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.SubcomposeAsyncImage
+import coil.Coil
+import coil.compose.AsyncImage
+import coil.memory.MemoryCache
+import coil.request.ImageRequest
 import org.ward.android.data.ChatEntity
 import org.ward.android.data.ContactEntity
 import org.ward.android.util.Colors
@@ -86,20 +94,75 @@ fun WardBackButton(onClick: () -> Unit) {
 @Composable
 fun Avatar(text: String, size: Int = 44, color: String = "", modifier: Modifier = Modifier, show: String? = null,
            photo: String = "") {
+    val context = LocalContext.current
     val roundedPreference = LocalAvatarShapeRounded.current
     val shape = if (size > 60) RoundedCornerShape(size.dp / 3)
         else if (roundedPreference) RoundedCornerShape((size * 0.3f).dp) else CircleShape
-    val fallback: @Composable () -> Unit = {
-        Text(Colors.initials(text), color = Color.White, fontSize = (size * 0.38).sp, fontWeight = FontWeight.SemiBold)
+    val initialModel = remember(photo) {
+        when {
+            photo.startsWith("mxc://") -> runCatching { org.ward.android.WardCore.get().cachedFile(photo) }.getOrNull()
+            photo.isNotBlank() -> photo
+            else -> null
+        }
     }
-    Box(modifier = modifier.size(size.dp).clip(shape).background(parseColor(color.ifBlank { Colors.forJid(text) })),
+    var resolvedModel by remember(photo) { mutableStateOf<Any?>(initialModel) }
+    val inMemoryHit = remember(context, photo) {
+        photo.isNotBlank() && Coil.imageLoader(context).memoryCache?.get(MemoryCache.Key(photo)) != null
+    }
+    var imageLoaded by remember(photo) { mutableStateOf(inMemoryHit) }
+    var imageFailed by remember(photo) { mutableStateOf(false) }
+
+    LaunchedEffect(photo) {
+        if (photo.startsWith("mxc://") && resolvedModel == null) {
+            val core = runCatching { org.ward.android.WardCore.get() }.getOrNull() ?: return@LaunchedEffect
+            val delaysMs = longArrayOf(0L, 1200L, 2500L)
+            for (waitMs in delaysMs) {
+                if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+                val fetched = core.cachedFile(photo)
+                    ?: core.localFile(photo, "avatar.png", "image/png", trackProgress = false)
+                if (fetched != null) {
+                    imageFailed = false
+                    resolvedModel = fetched
+                    break
+                }
+            }
+        }
+    }
+
+    val imageRequest = remember(context, photo, resolvedModel) {
+        resolvedModel?.let { model ->
+            ImageRequest.Builder(context)
+                .data(model)
+                .memoryCacheKey(photo)
+                .crossfade(false)
+                .build()
+        }
+    }
+    val bgColor = if (imageLoaded && !imageFailed) {
+        MaterialTheme.colorScheme.surfaceVariant
+    } else {
+        parseColor(color.ifBlank { Colors.forJid(text) })
+    }
+    Box(modifier = modifier.size(size.dp).clip(shape).background(bgColor),
         contentAlignment = Alignment.Center) {
-        if (photo.isNotBlank()) {
-            SubcomposeAsyncImage(model = photo, contentDescription = null, modifier = Modifier.matchParentSize(),
+        if (!imageLoaded || imageFailed || imageRequest == null) {
+            Text(Colors.initials(text), color = Color.White, fontSize = (size * 0.38).sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (imageRequest != null && !imageFailed) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = null,
+                modifier = Modifier.matchParentSize(),
                 contentScale = ContentScale.Crop,
-                loading = { },
-                error = { fallback() })
-        } else fallback()
+                onSuccess = {
+                    imageLoaded = true
+                    imageFailed = false
+                },
+                onError = {
+                    imageFailed = true
+                }
+            )
+        }
         if (show != null && show != "offline") {
             Box(Modifier.align(Alignment.BottomEnd).size((size * 0.24).dp).clip(CircleShape)
                 .background(presenceColor(show)).padding(0.dp))
@@ -190,7 +253,8 @@ fun ChatRow(
     photo: String = chat.avatar,
     selectionMode: Boolean = false,
     selected: Boolean = false,
-    onLongClick: (() -> Unit)? = null
+    onLongClick: (() -> Unit)? = null,
+    protocolBadge: String = ""
 ) {
     val context = LocalContext.current
     val twelveHour = TimeUtil.twelveHour(context, LocalTimeFormat.current)
@@ -206,6 +270,20 @@ fun ChatRow(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(chat.displayName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f), fontSize = 16.sp)
+                    if (protocolBadge.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.padding(start = 4.dp)
+                        ) {
+                            Text(
+                                protocolBadge,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                     if (chat.pinned) Icon(Icons.Filled.PushPin, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (showTimestamp) Text(TimeUtil.listStamp(chat.lastActivity, LocalTimeSeconds.current, twelveHour),
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -67,7 +67,51 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         intent?.getLongExtra(EXTRA_OPEN_CHAT, 0L)?.takeIf { it > 0L }?.let { pendingChatId.value = it }
-        intent?.data?.takeIf { it.scheme == "xmpp" }?.let { pendingJid.value = JidUtil.bare(it.toString()) }
+        val data = intent?.data ?: return
+        when {
+            data.scheme == "xmpp" || data.scheme == "matrix" -> pendingJid.value = JidUtil.bare(data.toString())
+            data.scheme == "ward" && data.host == "matrix-auth" -> {
+                lifecycleScope.launch {
+                    org.ward.android.matrix.MatrixAuth.handleAuthCallback(data).onSuccess { res ->
+                        runCatching {
+                            val core = WardCore.get()
+                            val existing = core.accounts().firstOrNull {
+                                it.isMatrix && it.jid.equals(res.userId.trim(), ignoreCase = true)
+                            }
+                            if (existing != null) {
+                                core.reauthMatrixAccount(
+                                    accountId = existing.id,
+                                    accessToken = res.accessToken,
+                                    refreshToken = res.refreshToken,
+                                    expiresInMs = res.expiresInMs,
+                                    deviceId = res.deviceId,
+                                    homeserverUrl = res.homeserverUrl,
+                                    oidcTokenEndpoint = res.oidcTokenEndpoint,
+                                    oidcClientId = res.oidcClientId
+                                )
+                            } else {
+                                val acc = core.addMatrixAccount(
+                                    res.userId,
+                                    res.homeserverUrl,
+                                    res.deviceId,
+                                    res.accessToken,
+                                    remember = true,
+                                    refreshToken = res.refreshToken,
+                                    expiresInMs = res.expiresInMs,
+                                    oidcTokenEndpoint = res.oidcTokenEndpoint,
+                                    oidcClientId = res.oidcClientId
+                                )
+                                core.connectAccount(acc, res.accessToken)
+                            }
+                        }
+                    }
+                }
+            }
+            data.scheme == "https" && data.host == "matrix.to" -> {
+                val target = JidUtil.bare(data.toString())
+                if (target.isNotBlank()) pendingJid.value = target
+            }
+        }
     }
 
     /**

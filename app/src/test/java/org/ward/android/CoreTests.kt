@@ -333,4 +333,69 @@ class CoreTests {
         } catch (_: Exception) { }
         assertFalse("Unauthenticated output file must be deleted", out.exists())
     }
+
+    @Test fun fileCryptoStreamingMultiChunkAndJcaInterop() {
+        val dir = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val payload = ByteArray(350 * 1024) { ((it * 31) and 0xFF).toByte() }
+            val src = File(dir, "big.bin").apply { writeBytes(payload) }
+            val enc = File(dir, "big.enc")
+            val dec = File(dir, "big.dec")
+            val (key, iv) = FileCrypto.encrypt(src, enc)
+            FileCrypto.decrypt(enc, dec, key, iv)
+            assertArrayEquals(payload, dec.readBytes())
+
+            // Verify JCA AES/GCM/NoPadding ciphertext (same format as Rust aes_gcm) decrypts cleanly
+            // with both 12-byte and 16-byte IVs.
+            for (ivLen in listOf(12, 16)) {
+                val jcaKey = ByteArray(32) { (it + 7).toByte() }
+                val jcaIv = ByteArray(ivLen) { (it + 3).toByte() }
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    javax.crypto.Cipher.ENCRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(jcaKey, "AES"),
+                    javax.crypto.spec.GCMParameterSpec(128, jcaIv),
+                )
+                val ct = cipher.doFinal(payload)
+                val jcaEnc = File(dir, "jca-$ivLen.enc").apply { writeBytes(ct) }
+                val jcaDec = File(dir, "jca-$ivLen.dec")
+                FileCrypto.decrypt(jcaEnc, jcaDec, jcaKey, jcaIv)
+                assertArrayEquals("JCA interop failed for ivLen=$ivLen", payload, jcaDec.readBytes())
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun crashLogFileNameAndTruncationAreWellFormed() {
+        val name = org.ward.android.ui.crashLogFileName(1_700_000_000_000L)
+        assertTrue("Expected ward-crash-*.log, got $name", name.startsWith("ward-crash-") && name.endsWith(".log"))
+        val big = "A".repeat(30_000)
+        val truncated = CrashHandler.truncateCrashText(big)
+        assertTrue(truncated.length < big.length)
+        assertTrue(truncated.contains("characters truncated"))
+    }
+
+    @Test fun xmppModificationGuardsEnforceOriginalAuthor() {
+        // 1:1 chats: peer (incoming) cannot edit/retract our outgoing message, and vice versa
+        assertTrue(org.ward.android.xmpp.canModifyDirectMessage(oldDirection = 1, incomingIsOutgoing = true))
+        assertTrue(org.ward.android.xmpp.canModifyDirectMessage(oldDirection = 0, incomingIsOutgoing = false))
+        assertFalse(org.ward.android.xmpp.canModifyDirectMessage(oldDirection = 1, incomingIsOutgoing = false))
+        assertFalse(org.ward.android.xmpp.canModifyDirectMessage(oldDirection = 0, incomingIsOutgoing = true))
+
+        // MUC: occupant can only edit/retract own messages unless it's a room moderator action
+        assertTrue(org.ward.android.xmpp.canModifyGroupMessage(oldSender = "alice", actorNick = "alice", isModeratorAction = false))
+        assertFalse(org.ward.android.xmpp.canModifyGroupMessage(oldSender = "alice", actorNick = "bob", isModeratorAction = false))
+        assertFalse(org.ward.android.xmpp.canModifyGroupMessage(oldSender = "alice", actorNick = null, isModeratorAction = false))
+        assertTrue(org.ward.android.xmpp.canModifyGroupMessage(oldSender = "alice", actorNick = null, isModeratorAction = true))
+    }
+
+    @Test fun parseReactionsWorksStandalone() {
+        val parsed = parseReactions("""[{"emoji":["👍","🎉"],"who":"Alice","mine":false}]""")
+        assertEquals(1, parsed.size)
+        assertEquals(listOf("👍", "🎉"), parsed[0].emoji)
+        assertEquals("Alice", parsed[0].who)
+        assertFalse(parsed[0].mine)
+        assertTrue(parseReactions("invalid").isEmpty())
+    }
 }

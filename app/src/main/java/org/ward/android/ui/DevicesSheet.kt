@@ -50,6 +50,9 @@ import org.ward.android.xmpp.OmemoBackup
 @Composable
 fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = false, onDismiss: () -> Unit) {
     val devices by vm.core.dao.devices(accountId, jid).collectAsState(initial = emptyList())
+    val matrixDevices by vm.matrixDevices(accountId, jid).collectAsState(initial = emptyList())
+    var verifyTarget by remember { mutableStateOf<org.ward.android.data.MatrixDeviceEntity?>(null) }
+    var showRecoverySheet by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf<DeviceEntity?>(null) }
     var remove by remember { mutableStateOf<DeviceEntity?>(null) }
     var account by remember { mutableStateOf<AccountEntity?>(null) }
@@ -160,12 +163,17 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                     message = "Refreshing device lists from server…"
                     scope.launch {
                         try {
-                            val s = vm.core.session(accountId)
-                            message = if (s == null) {
-                                "Account is not connected"
+                            if (account?.isMatrix == true) {
+                                withContext(Dispatchers.IO) { vm.core.matrixSession(accountId)?.loadDevices(jid) }
+                                message = "Matrix devices refreshed."
                             } else {
-                                runCatching { s.refreshAllDevices(jid) }
-                                    .getOrElse { "Refresh failed: ${it.message ?: "unknown error"}" }
+                                val s = vm.core.xmppSession(accountId)
+                                message = if (s == null) {
+                                    "Account is not connected"
+                                } else {
+                                    runCatching { s.refreshAllDevices(jid) }
+                                        .getOrElse { "Refresh failed: ${it.message ?: "unknown error"}" }
+                                }
                             }
                         } finally {
                             busy = false
@@ -189,6 +197,100 @@ fun DevicesSheet(vm: AppViewModel, accountId: Long, jid: String, own: Boolean = 
                         Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.inverseOnSurface)
                     }
                 }
+            }
+
+            if (account?.isMatrix == true) {
+                val mSess = vm.core.matrixSession(accountId)
+                var backupExport by remember { mutableStateOf<Boolean?>(null) }
+                if (mSess != null) {
+                    SettingsSectionLabel("Matrix E2EE & Keys")
+                    SettingsGroup {
+                        if (own && account?.matrixDeviceId?.isNotBlank() == true) {
+                            PanelListItem(
+                                headlineContent = { Text("This device", style = MaterialTheme.typography.titleMedium) },
+                                supportingContent = { Text(account!!.matrixDeviceId, fontFamily = FontFamily.Monospace) },
+                                leadingContent = { Icon(Icons.Filled.Smartphone, null) },
+                                trailingContent = {
+                                    TextButton(onClick = {
+                                        verifyTarget = org.ward.android.data.MatrixDeviceEntity(
+                                            accountId = accountId,
+                                            userId = jid,
+                                            deviceId = account!!.matrixDeviceId,
+                                            displayName = "This device",
+                                            curve25519Key = "",
+                                            ed25519Key = "",
+                                            trust = "verified"
+                                        )
+                                    }) { Text("Verify / QR") }
+                                }
+                            )
+                            SettingsDivider()
+                        }
+                        PanelListItem(
+                            headlineContent = { Text("Recovery Key & Backup", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("Unlock Secret Storage (SSSS) or create a recovery key") },
+                            leadingContent = { Icon(Icons.Filled.Lock, null) },
+                            modifier = Modifier.clickable { showRecoverySheet = true }
+                        )
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("Export room keys…", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("Save an encrypted Megolm key backup file") },
+                            leadingContent = { Icon(Icons.Filled.Download, null) },
+                            modifier = Modifier.clickable { backupExport = true }
+                        )
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("Import room keys…", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("Restore Megolm room keys from a backup file") },
+                            leadingContent = { Icon(Icons.Filled.Upload, null) },
+                            modifier = Modifier.clickable { backupExport = false }
+                        )
+                    }
+                }
+                SettingsSectionLabel("Matrix Devices", "Olm/Megolm devices for $jid")
+                SettingsGroup {
+                    if (matrixDevices.isEmpty()) {
+                        PanelListItem(
+                            headlineContent = { Text("No Matrix devices cached yet", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("Tap refresh to query /keys/query.") },
+                            leadingContent = { Icon(Icons.Filled.Devices, null) }
+                        )
+                    } else {
+                        matrixDevices.forEachIndexed { idx, md ->
+                            if (idx > 0) SettingsDivider()
+                            PanelListItem(
+                                headlineContent = { Text(md.displayName.ifBlank { md.deviceId }, style = MaterialTheme.typography.titleMedium) },
+                                supportingContent = { Text("${md.deviceId} • ${md.trust}\nEd25519: ${md.ed25519Key.take(24)}…") },
+                                leadingContent = { Icon(Icons.Filled.VerifiedUser, null) },
+                                trailingContent = {
+                                    if (mSess != null) {
+                                        TextButton(onClick = { verifyTarget = md }) { Text("Verify") }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                verifyTarget?.let { target ->
+                    if (mSess != null) {
+                        MatrixVerifySheet(mSess, target.userId, target.deviceId) { verifyTarget = null }
+                    }
+                }
+                if (showRecoverySheet && mSess != null) {
+                    MatrixRecoverySheet(mSess) { showRecoverySheet = false }
+                }
+                backupExport?.let { isExport ->
+                    if (mSess != null) {
+                        MatrixKeyBackupFileDialog(
+                            isExport = isExport,
+                            session = mSess,
+                            onDone = { msg -> backupExport = null; message = msg },
+                            onDismiss = { backupExport = null }
+                        )
+                    }
+                }
+                return@Column
             }
 
             if (devices.isEmpty()) {
@@ -527,7 +629,7 @@ private fun DeviceRow(
                         label = { Text("Forget") },
                         leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, Modifier.size(16.dp)) }
                     )
-                } else if (d.protocol == "omemo2") {
+                } else if (d.protocol == "omemo2" || d.protocol == "pq") {
                     AssistChip(
                         onClick = onRemove,
                         label = { Text("Remove", color = MaterialTheme.colorScheme.error) },

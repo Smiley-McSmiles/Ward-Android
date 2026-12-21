@@ -109,7 +109,7 @@ object OmemoBackup {
         if (store.isEmpty()) throw BackupError("This file is damaged")
 
         val wasOnline = core.isOnline(account.id)
-        val session = core.session(account.id)
+        val session = core.xmppSession(account.id)
         val ownId = session?.omemo2?.deviceId
             ?: session?.omemo?.ownDevice?.deviceId
             ?: legacyDeviceId(store, account.jid)
@@ -181,7 +181,7 @@ object OmemoBackup {
                 else -> continue
             }
             for (account in core.accounts()) {
-                val session = core.session(account.id)
+                val session = core.xmppSession(account.id)
                 for (device in core.dao.devicesOnce(account.id, jid)) {
                     val clean = device.fingerprint.replace(":", "").replace(" ", "").lowercase()
                     val converted = curveFingerprint(device.fingerprint, device.protocol)
@@ -202,7 +202,7 @@ object OmemoBackup {
 
     // ------------------------------------------------------------------ store construction
     private fun buildGtkStore(core: WardCore, account: AccountEntity): Map<String, String> {
-        val session = core.session(account.id)
+        val session = core.xmppSession(account.id)
         val omemo2 = session?.omemo2?.snapshotKeys()
         val legacy = legacySnapshot(core, account, session?.omemo?.ownDevice?.deviceId)
         val deviceId = omemo2?.deviceId ?: legacy?.deviceId ?: 0

@@ -20,18 +20,22 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.ward.android.data.*
+import org.ward.android.matrix.MatrixBridge
+import org.ward.android.matrix.MatrixSession
+import org.ward.android.protocol.AccountBackend
 import org.ward.android.util.Colors
 import org.ward.android.util.JidUtil
 import org.ward.android.util.SecretStore
 import org.ward.android.xmpp.*
-import org.ward.android.xmpp.JingleIqs
-import org.ward.android.xmpp.initExtensionProviders
 import java.io.File
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -47,8 +51,10 @@ class WardCore private constructor(val context: Context) {
         android.util.Log.e("WardCore", "Uncaught coroutine exception", e)
     }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
-    private val sessions = ConcurrentHashMap<Long, XmppSession>()
+    private val sessions = ConcurrentHashMap<Long, AccountBackend>()
     private val downloadJobs = ConcurrentHashMap<String, Deferred<File?>>()
+    private val completedCacheIndex = ConcurrentHashMap<String, File>()
+    private val mxcDownloadSemaphore = Semaphore(6)
     private val _states = MutableStateFlow<Map<Long, ConnectionState>>(emptyMap())
     val states: StateFlow<Map<Long, ConnectionState>> = _states
     private val _typing = MutableStateFlow<Map<Long, String>>(emptyMap())
@@ -138,6 +144,112 @@ class WardCore private constructor(val context: Context) {
         return acc.copy(id = id)
     }
 
+    suspend fun addMatrixAccount(
+        userId: String,
+        homeserverUrl: String,
+        deviceId: String,
+        accessToken: String,
+        remember: Boolean = true,
+        refreshToken: String = "",
+        expiresInMs: Long = 0L,
+        oidcTokenEndpoint: String = "",
+        oidcClientId: String = ""
+    ): AccountEntity {
+        val cleanId = userId.trim()
+        val existing = dao.accountsNow()
+        if (existing.any { it.jid.equals(cleanId, ignoreCase = true) && it.isMatrix }) {
+            throw IllegalStateException("This Matrix account is already added.")
+        }
+        val color = listOf("#3584e4", "#9141ac", "#26a269", "#e66100", "#c88800", "#2190a4")[existing.size % 6]
+        val encryptedToken = if (remember) {
+            SecretStore.encryptOrNull(accessToken)
+                ?: throw IllegalStateException("Android secure storage is unavailable, so the token could not be saved.")
+        } else ""
+        val encryptedRefresh = if (remember && refreshToken.isNotBlank()) {
+            SecretStore.encryptOrNull(refreshToken) ?: ""
+        } else ""
+        val expiresAt = if (expiresInMs > 0L) System.currentTimeMillis() + expiresInMs else 0L
+        val opts = mutableMapOf<String, String>()
+        if (oidcTokenEndpoint.isNotBlank()) opts["matrix_oidc_token_endpoint"] = oidcTokenEndpoint.trim()
+        if (oidcClientId.isNotBlank()) opts["matrix_oidc_client_id"] = oidcClientId.trim()
+        val acc = AccountEntity(
+            jid = cleanId,
+            encryptedPassword = encryptedToken,
+            color = color,
+            optionsJson = if (opts.isEmpty()) "{}" else gson.toJson(opts),
+            protocol = "matrix",
+            homeserverUrl = homeserverUrl.trimEnd('/'),
+            matrixDeviceId = deviceId,
+            nickname = cleanId.removePrefix("@").substringBefore(':'),
+            matrixRefreshToken = encryptedRefresh,
+            tokenExpiresAt = expiresAt
+        )
+        val id = dao.insertAccount(acc)
+        return acc.copy(id = id)
+    }
+
+    /**
+     * Re-authenticates an existing Matrix account in-place, preserving its Room chats,
+     * messages, and local E2EE crypto store (`matrix/<accountId>/matrix_crypto.db`).
+     */
+    suspend fun reauthMatrixAccount(
+        accountId: Long,
+        accessToken: String,
+        refreshToken: String = "",
+        expiresInMs: Long = 0L,
+        deviceId: String = "",
+        homeserverUrl: String = "",
+        oidcTokenEndpoint: String = "",
+        oidcClientId: String = ""
+    ): AccountEntity {
+        val acc = dao.account(accountId) ?: throw IllegalStateException("Matrix account not found.")
+        val encryptedToken = SecretStore.encryptOrNull(accessToken)
+            ?: throw IllegalStateException("Android secure storage is unavailable, so the token could not be saved.")
+        val encryptedRefresh = if (refreshToken.isNotBlank()) {
+            SecretStore.encryptOrNull(refreshToken) ?: ""
+        } else ""
+        val expiresAt = if (expiresInMs > 0L) System.currentTimeMillis() + expiresInMs else 0L
+        val map = runCatching {
+            gson.fromJson<Map<String, String>>(acc.optionsJson, object : TypeToken<Map<String, String>>() {}.type)
+        }.getOrNull()?.toMutableMap() ?: mutableMapOf()
+        if (oidcTokenEndpoint.isNotBlank() && oidcClientId.isNotBlank()) {
+            map["matrix_oidc_token_endpoint"] = oidcTokenEndpoint.trim()
+            map["matrix_oidc_client_id"] = oidcClientId.trim()
+        } else {
+            map.remove("matrix_oidc_token_endpoint")
+            map.remove("matrix_oidc_client_id")
+        }
+        val updated = acc.copy(
+            encryptedPassword = encryptedToken,
+            matrixRefreshToken = encryptedRefresh,
+            tokenExpiresAt = expiresAt,
+            matrixDeviceId = deviceId.trim().ifBlank { acc.matrixDeviceId },
+            homeserverUrl = homeserverUrl.trim().trimEnd('/').ifBlank { acc.homeserverUrl },
+            optionsJson = if (map.isEmpty()) "{}" else gson.toJson(map),
+            enabled = true
+        )
+        dao.updateAccount(updated)
+        accountList = dao.accountsNow()
+        connectAccount(updated, accessToken)
+        return updated
+    }
+
+    fun refreshTokenOf(acc: AccountEntity): String =
+        if (acc.matrixRefreshToken.isBlank()) "" else SecretStore.decrypt(acc.matrixRefreshToken)
+
+    suspend fun updateMatrixTokens(
+        accountId: Long,
+        accessToken: String,
+        refreshToken: String,
+        expiresInMs: Long
+    ) {
+        val acc = dao.account(accountId) ?: return
+        val encAccess = if (accessToken.isNotBlank()) SecretStore.encryptOrNull(accessToken) ?: acc.encryptedPassword else acc.encryptedPassword
+        val encRefresh = if (refreshToken.isNotBlank()) SecretStore.encryptOrNull(refreshToken) ?: acc.matrixRefreshToken else acc.matrixRefreshToken
+        val expiresAt = if (expiresInMs > 0L) System.currentTimeMillis() + expiresInMs else 0L
+        dao.setAccountMatrixTokens(accountId, encAccess, encRefresh, expiresAt)
+    }
+
     suspend fun updateAccount(acc: AccountEntity) = dao.updateAccount(acc)
 
     suspend fun setAccountOption(acc: AccountEntity, key: String, value: String): AccountEntity {
@@ -178,7 +290,11 @@ class WardCore private constructor(val context: Context) {
             return
         }
         disconnect(acc.id)
-        val session = XmppSession(this, acc, password)
+        val session: AccountBackend = if (acc.isMatrix) {
+            MatrixSession(this, acc, password)
+        } else {
+            XmppSession(this, acc, password)
+        }
         sessions[acc.id] = session
         session.start()
     }
@@ -187,8 +303,10 @@ class WardCore private constructor(val context: Context) {
         sessions.remove(accountId)?.stop()
         setState(accountId, ConnectionState("offline"))
     }
-    fun session(accountId: Long): XmppSession? = sessions[accountId]
-    fun allSessions(): List<XmppSession> = sessions.values.toList()
+    fun session(accountId: Long): AccountBackend? = sessions[accountId]
+    fun xmppSession(accountId: Long): XmppSession? = sessions[accountId] as? XmppSession
+    fun matrixSession(accountId: Long): MatrixSession? = sessions[accountId] as? MatrixSession
+    fun allSessions(): List<AccountBackend> = sessions.values.toList()
     fun isOnline(accountId: Long): Boolean = sessions[accountId]?.online == true
 
     /**
@@ -203,24 +321,32 @@ class WardCore private constructor(val context: Context) {
         dao.clearAllReceipts()
         dao.clearAllDevices()
         dao.clearAllPgpKeys()
+        dao.clearAllMatrixDevices()
+        dao.clearAllMatrixRooms()
+        dao.clearAllMatrixSpaceChildren()
+        dao.clearAllMatrixReactionEvents()
+        dao.clearAllMatrixReadReceipts()
+        dao.clearAllMatrixPollVotes()
+        dao.clearAllAccountSyncTokens()
         dao.resetAllChats()
         runCatching { File(context.filesDir, "omemo").deleteRecursively() }
         runCatching { File(context.filesDir, "omemo2").deleteRecursively() }
         runCatching { File(context.filesDir, "pgp").deleteRecursively() }
+        runCatching { File(context.filesDir, "matrix").deleteRecursively() }
         runCatching { context.filesDir.listFiles { f -> f.name.startsWith("omemo2-") }?.forEach { it.delete() } }
         runCatching { File(context.filesDir, "reset-legacy-omemo").delete() }
         recalcUnread()
     }
 
     fun repairOmemo2(): String {
-        val all = allSessions()
-        if (all.isEmpty()) return "No connected accounts. Connect an account and try again."
+        val all = allSessions().filterIsInstance<XmppSession>()
+        if (all.isEmpty()) return "No connected XMPP accounts. Connect an account and try again."
         return all.joinToString("\n") { s -> s.repairOmemo2() ?: "${s.account.jid}: not connected" }
     }
 
     fun repairPq(): String {
-        val all = allSessions()
-        if (all.isEmpty()) return "No connected accounts. Connect an account and try again."
+        val all = allSessions().filterIsInstance<XmppSession>()
+        if (all.isEmpty()) return "No connected XMPP accounts. Connect an account and try again."
         return all.joinToString("\n") { s -> s.repairPq() ?: "${s.account.jid}: not connected" }
     }
 
@@ -230,11 +356,6 @@ class WardCore private constructor(val context: Context) {
         return all.joinToString("\n\n") { s -> s.encryptionDiagnostics() }
     }
 
-    /**
-     * Reconcile local OMEMO state with the server's published device lists. This deliberately
-     * fetches from PEP first, because the local database can contain devices that were removed
-     * from the server months ago (or bundles left behind by a reset).
-     */
     /**
      * Force a fresh connection for one account and wait for it to come online. The old session is
      * torn down, so a stream that Smack still reports as connected cannot hold the sync hostage.
@@ -254,20 +375,57 @@ class WardCore private constructor(val context: Context) {
      * Re-sync every open chat from the server archive, optionally for one account. Each account is
      * reconnected first, so the sync runs on a fresh stream rather than a stale one.
      */
-    suspend fun resyncHistory(accountId: Long? = null): String {
-        val accounts = dao.accountsNow().filter { accountId == null || it.id == accountId }
+    suspend fun resyncHistory(accountFilter: Long? = null): String {
+        val accounts = dao.accountsNow().filter { accountFilter == null || it.id == accountFilter }
         if (accounts.isEmpty()) return "No accounts to re-sync."
         val lines = mutableListOf<String>()
         for (acc in accounts) {
-            val online = forceReconnect(acc.id)
-            if (!online) {
-                lines += "${acc.jid}: could not reconnect, so nothing was synced."
-                continue
+            if (acc.isMatrix) {
+                if (!isOnline(acc.id)) {
+                    connectAccount(acc)
+                    val deadline = System.currentTimeMillis() + 8_000L
+                    while (System.currentTimeMillis() < deadline) {
+                        val ms = matrixSession(acc.id)
+                        if (ms != null && ms.nativeHandle != 0L && isOnline(acc.id)) break
+                        kotlinx.coroutines.delay(250)
+                    }
+                }
+                val s = session(acc.id)
+                if (s != null) lines += s.resyncAllChats()
+                else lines += "${acc.jid}: Matrix session not started."
+            } else {
+                val online = forceReconnect(acc.id)
+                if (!online) {
+                    lines += "${acc.jid}: could not reconnect, so nothing was synced."
+                    continue
+                }
+                session(acc.id)?.let { lines += it.resyncAllChats() }
             }
-            session(acc.id)?.let { lines += it.resyncAllChats() }
         }
         return lines.joinToString("\n")
     }
+
+    suspend fun resyncChat(chat: ChatEntity): String {
+        val acc = dao.account(chat.accountId) ?: return "Account not found."
+        if (!isOnline(acc.id)) {
+            if (acc.isMatrix) {
+                connectAccount(acc)
+                val deadline = System.currentTimeMillis() + 8_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val ms = matrixSession(acc.id)
+                    if (ms != null && ms.nativeHandle != 0L && isOnline(acc.id)) break
+                    kotlinx.coroutines.delay(250)
+                }
+            } else {
+                if (!forceReconnect(acc.id)) return "${acc.jid}: could not reconnect."
+            }
+        }
+        val s = session(acc.id) ?: return "${acc.jid}: not connected."
+        return s.resyncChat(chat)
+    }
+
+    suspend fun loadOlder(chat: ChatEntity, limit: Int = 50): Int =
+        sessions[chat.accountId]?.loadOlder(chat, limit) ?: 0
 
     suspend fun cleanUpKeys(): String {
         val all = allSessions()
@@ -287,28 +445,52 @@ class WardCore private constructor(val context: Context) {
     }
 
     suspend fun ensureChat(accountId: Long, jid: String, type: String = "chat", name: String = ""): ChatEntity {
-        val bare = JidUtil.bare(jid)
+        val acc = dao.account(accountId)
+        var bare = JidUtil.bare(jid)
+        var effectiveType = type
+        if (acc?.isMatrix == true) {
+            val ms = matrixSession(accountId)
+            if (bare.startsWith("@") && ms != null) {
+                val createdRoom = ms.createDm(bare).getOrNull()
+                if (!createdRoom.isNullOrBlank()) {
+                    bare = createdRoom
+                    effectiveType = "chat"
+                }
+            } else if (bare.startsWith("#") && ms != null) {
+                val joinedRoom = ms.joinRoomOrAlias(bare).getOrNull()
+                if (!joinedRoom.isNullOrBlank()) {
+                    bare = joinedRoom
+                    effectiveType = "groupchat"
+                }
+            }
+        }
         val existing = dao.chat(accountId, bare)
         val existingContact = dao.contact(accountId, bare)
         if (existing != null) {
             val avatar = existingContact?.avatar.orEmpty()
-            if (existing.avatar.isBlank() && avatar.isNotBlank()) {
-                val updated = existing.copy(avatar = avatar)
+            val upgradedType = if (acc?.isMatrix == true && effectiveType == "chat" && existing.type != "chat") "chat" else existing.type
+            if ((existing.avatar.isBlank() && avatar.isNotBlank()) || upgradedType != existing.type) {
+                val updated = existing.copy(
+                    avatar = existing.avatar.ifBlank { avatar },
+                    type = upgradedType
+                )
                 dao.updateChat(updated)
                 return updated
             }
             return existing
         }
-        val acc = dao.account(accountId)
         val contact = existingContact
-        val display = name.ifBlank { contact?.name ?: if (type == "groupchat") bare.substringBefore('@') else JidUtil.nick(bare) }
+        val display = name.ifBlank {
+            contact?.name ?: if (bare.startsWith("!")) bare else JidUtil.nick(bare)
+        }
         val defaultEnc = acc?.let { accountEncryptionDefault(it) } ?: "default"
         val encryption = when {
+            acc?.isMatrix == true && effectiveType == "chat" -> "matrix_e2ee"
+            acc?.isMatrix == true -> "off"
             defaultEnc != "default" -> defaultEnc
-            type == "chat" -> "default"
             else -> "default"
         }
-        val id = dao.insertChat(ChatEntity(accountId = accountId, jid = bare, type = type, name = display,
+        val id = dao.insertChat(ChatEntity(accountId = accountId, jid = bare, type = effectiveType, name = display,
             encryption = encryption, avatar = contact?.avatar ?: ""))
         return dao.chat(id) ?: dao.chat(accountId, bare)!!
     }
@@ -323,17 +505,23 @@ class WardCore private constructor(val context: Context) {
     }
 
     fun effectiveEncryption(chat: ChatEntity, acc: AccountEntity? = null): String {
+        val resolvedAcc = acc ?: sessions[chat.accountId]?.account
+        if (resolvedAcc?.isMatrix == true || chat.encryption == "matrix_e2ee") {
+            return if (chat.encryption == "matrix_e2ee") "matrix_e2ee" else "off"
+        }
+        if (chat.encryption in listOf("off", "plain")) return "off"
         if (chat.encryption in listOf("pq", "pqxdh", "spqr")) return "pq"
         if (chat.encryption == "omemo2") return "omemo"
-        if (chat.encryption != "default") return chat.encryption
+        if (chat.encryption != "default" && chat.encryption.isNotBlank()) return chat.encryption
         val perAccount = acc?.let { accountEncryptionDefault(it) } ?: "default"
+        if (perAccount in listOf("off", "plain")) return "off"
         if (perAccount in listOf("pq", "pqxdh", "spqr")) return "pq"
-        if (perAccount != "default") return perAccount
+        if (perAccount !in listOf("default", "", "always", "available")) return perAccount
         val def = settings.string("encryption.default", "always")
-        if (def == "off") return "off"
+        if (def == "off" && perAccount != "always") return "off"
         val pref = settings.string("encryption.protocol", "pq")
         if (pref == "pq" && !chat.isGroup) {
-            val sess = sessions[chat.accountId]
+            val sess = xmppSession(chat.accountId)
             val pqSvc = sess?.pq
             if (pqSvc != null && (pqSvc.hasPeerDevices(chat.jid) || sess.isWardPeer(chat.jid))) {
                 return "pq"
@@ -372,8 +560,16 @@ class WardCore private constructor(val context: Context) {
      */
     suspend fun forward(target: ChatEntity, message: MessageEntity) {
         val type = object : TypeToken<List<Map<String, Any>>>() {}.type
-        val atts: List<Map<String, Any>> = runCatching { gson.fromJson<List<Map<String, Any>>>(message.attachmentsJson, type) }
+        val parsedAtts: List<Map<String, Any>> = runCatching { gson.fromJson<List<Map<String, Any>>>(message.attachmentsJson, type) }
             .getOrNull() ?: emptyList()
+        val srcChat = dao.chat(message.chatId)
+        val atts = if (parsedAtts.isNotEmpty()) {
+            parsedAtts
+        } else if (message.rawJson.isNotBlank() && (message.kind == "file" || message.kind == "sticker")) {
+            org.ward.android.matrix.extractMatrixAttachmentsFromEventJson(message.rawJson, srcChat?.accountId ?: 0L)
+        } else {
+            emptyList()
+        }
         val names = atts.mapNotNull { it["name"]?.toString() }.toSet()
         val urls = atts.mapNotNull { it["url"]?.toString()?.trim() }.toSet()
         val body = message.body.trim()
@@ -385,38 +581,59 @@ class WardCore private constructor(val context: Context) {
             val url = a["url"]?.toString()?.takeIf { it.isNotBlank() } ?: ""
             val name = a["name"]?.toString()?.takeIf { it.isNotBlank() } ?: "file"
             val mime = a["mime"]?.toString() ?: org.ward.android.xmpp.guessMime(name)
+            val matrixAccId = (a["matrixAccountId"] as? Number)?.toLong() ?: (srcChat?.accountId ?: 0L)
+            val matrixFileJson = a["matrixFile"]?.toString().orEmpty()
             val localPath = a["local"]?.toString()?.takeIf { it.isNotBlank() }
             val existing = localPath?.let { File(it) }?.takeIf { it.isFile }
-            val file = existing ?: (if (url.isNotBlank()) localFile(url, name, mime) else null)
+            val file = existing ?: (if (url.isNotBlank()) localFile(url, name, mime, matrixAccId, matrixFileJson) else null)
             if (file != null && file.isFile) {
                 sendFile(target, Uri.fromFile(file))
-            } else if (url.isNotBlank()) {
+            } else if (url.startsWith("https://") || url.startsWith("http://")) {
                 fallbackUrls.add(url)
             }
         }
         if (fallbackUrls.isNotEmpty()) sendText(target, fallbackUrls.joinToString("\n\n"))
     }
 
-    suspend fun touchChat(chat: ChatEntity, msg: MessageEntity, outgoing: Boolean = false, notify: Boolean = true) {
-        val active = isChatActive(chat.id)
+    suspend fun touchChat(
+        chat: ChatEntity,
+        msg: MessageEntity,
+        outgoing: Boolean = false,
+        notify: Boolean = true,
+        isHistory: Boolean = false
+    ) {
+        val cur = dao.chat(chat.id) ?: chat
+        val active = isChatActive(cur.id)
         val mentions = msg.mentionsMe
-        val newUnread = if (!outgoing && !active) chat.unread + 1 else chat.unread
-        val newMentions = if (!outgoing && !active && mentions) chat.mentions + 1 else chat.mentions
-        val preview = when {
+        val newUnread = if (!outgoing && !active && !isHistory) cur.unread + 1 else cur.unread
+        val newMentions = if (!outgoing && !active && !isHistory && mentions) cur.mentions + 1 else cur.mentions
+        val candidatePreview = when {
             msg.retracted > 0 -> "Message deleted"
             msg.kind == "me" && msg.body.isNotBlank() ->
                 msg.body.removePrefix("/me ").trimStart().lineSequence().firstOrNull() ?: ""
             msg.body.isNotBlank() -> msg.body.lineSequence().firstOrNull() ?: ""
             msg.attachmentsJson != "[]" -> "📎 Attachment"
-            else -> chat.preview
+            else -> cur.preview
         }
-        val updated = chat.copy(lastActivity = msg.timestamp, preview = preview,
-            previewSender = if (outgoing) "You" else msg.senderName.ifBlank { msg.sender },
-            unread = newUnread, mentions = newMentions, draft = if (active) chat.draft else chat.draft)
-        dao.updateChat(updated)
-        if (!outgoing && notify && !active && !msg.rawJson.contains("\"silent\":true")) {
+        val shouldAdvancePreview = shouldUpdateChatPreview(cur.lastActivity, cur.preview, msg.timestamp)
+        val nextLastActivity = when {
+            cur.lastActivity == 0L -> msg.timestamp
+            shouldAdvancePreview -> maxOf(cur.lastActivity, msg.timestamp)
+            else -> cur.lastActivity
+        }
+        val nextPreview = if (shouldAdvancePreview) candidatePreview else cur.preview
+        val nextPreviewSender = if (shouldAdvancePreview) (if (outgoing) "You" else msg.senderName.ifBlank { msg.sender }) else cur.previewSender
+        val updated = cur.copy(
+            lastActivity = nextLastActivity,
+            preview = nextPreview,
+            previewSender = nextPreviewSender,
+            unread = newUnread,
+            mentions = newMentions
+        )
+        dao.updateChatActivity(cur.id, nextLastActivity, nextPreview, nextPreviewSender, newUnread, newMentions)
+        if (!outgoing && notify && !isHistory && !active && !msg.rawJson.contains("\"silent\":true")) {
             if (settings.bool("notify.enabled")) {
-                dao.account(chat.accountId)?.let { notificationSink?.invoke(msg, updated, it) }
+                dao.account(cur.accountId)?.let { notificationSink?.invoke(msg, updated, it) }
             }
         }
     }
@@ -424,10 +641,9 @@ class WardCore private constructor(val context: Context) {
     suspend fun markRead(chat: ChatEntity, force: Boolean = false) {
         if (!force && !isChatActive(chat.id)) return
         notificationDismissSink?.invoke(chat.id)
-        val msgs = dao.messagesNow(chat.id, 500)
+        val msgs = dao.messagesNow(chat.id, 50)
         val lastIn = msgs.firstOrNull { it.direction == 0 }
-        val updated = chat.copy(unread = 0, mentions = 0, lastReadId = lastIn?.id ?: chat.lastReadId)
-        dao.updateChat(updated)
+        dao.markChatRead(chat.id, lastIn?.id ?: chat.lastReadId)
         if (lastIn != null && settings.bool("chats.send_markers")) sessions[chat.accountId]?.sendDisplayed(chat, lastIn)
     }
 
@@ -443,12 +659,18 @@ class WardCore private constructor(val context: Context) {
     suspend fun maybeRespondToRemoteLocate(chat: ChatEntity, account: AccountEntity, msg: MessageEntity) {
         if (!settings.bool("chats.remote_locate")) return
         if (chat.isGroup) return
-        val isSelf = chat.jid.equals(account.jid, ignoreCase = true)
+        val isSelf = chat.jid.equals(account.jid, ignoreCase = true) ||
+            (account.isMatrix && chat.name == "Saved Messages" && msg.senderJid.equals(account.jid, ignoreCase = true))
         if (!isSelf) {
             // Only respond to incoming /locate from explicitly allowlisted contacts in direct chats.
             if (msg.direction != 0) return
             val allowed = settings.list("chats.remote_locate_contacts").map { it.lowercase(java.util.Locale.US) }.toSet()
-            if (chat.jid.lowercase(java.util.Locale.US) !in allowed) return
+            val candidatePeer = if (account.isMatrix) {
+                msg.senderJid.ifBlank { matrixSession(account.id)?.peerUserIdForRoom(chat.jid).orEmpty() }
+            } else {
+                chat.jid
+            }
+            if (candidatePeer.lowercase(java.util.Locale.US) !in allowed && chat.jid.lowercase(java.util.Locale.US) !in allowed) return
         }
         val cmd = msg.body.trim().lowercase(java.util.Locale.US)
         if (cmd != "/locate" && cmd != "!locate") return
@@ -576,6 +798,10 @@ class WardCore private constructor(val context: Context) {
 
     suspend fun setPinned(chat: ChatEntity, pinned: Boolean) {
         dao.updateChat(chat.copy(pinned = pinned))
+        matrixSession(chat.accountId)?.let { ms ->
+            if (pinned) ms.putRoomTag(chat.jid, "m.favourite", 0.5)
+            else ms.deleteRoomTag(chat.jid, "m.favourite")
+        }
     }
     suspend fun setMuted(chat: ChatEntity, until: Long) = dao.updateChat(chat.copy(mutedUntil = until))
     suspend fun setArchived(chat: ChatEntity, archived: Boolean) = dao.updateChat(chat.copy(archived = archived))
@@ -583,7 +809,7 @@ class WardCore private constructor(val context: Context) {
         dao.setChatEncryption(chat.id, encryption)
         // A mode switch is a good moment to discard a stale OMEMO device list so both the
         // contact's current devices and our own published device are picked up.
-        sessions[chat.accountId]?.refreshOmemoDevices(chat.jid)
+        sessions[chat.accountId]?.refreshDevices(chat.jid)
     }
     suspend fun setNotify(chat: ChatEntity, notify: String) = dao.updateChat(chat.copy(notify = notify))
     suspend fun clearHistory(chat: ChatEntity) {
@@ -614,8 +840,10 @@ class WardCore private constructor(val context: Context) {
 
     suspend fun blockContact(accountId: Long, jid: String, block: Boolean) {
         session(accountId)?.setBlocked(jid, block)
-        val c = dao.contact(accountId, jid) ?: ContactEntity(accountId, JidUtil.bare(jid))
-        dao.insertContact(c.copy(blocked = block))
+        if (!jid.startsWith("!")) {
+            val c = dao.contact(accountId, jid) ?: ContactEntity(accountId, JidUtil.bare(jid))
+            dao.insertContact(c.copy(blocked = block))
+        }
     }
 
     suspend fun acceptRequest(accountId: Long, jid: String) {
@@ -646,13 +874,20 @@ class WardCore private constructor(val context: Context) {
 
     suspend fun openSavedMessages(accountId: Long): ChatEntity? {
         val acc = dao.account(accountId) ?: return null
-        val existed = dao.chat(accountId, acc.jid) != null
-        var chat = openChatWith(accountId, acc.jid, "chat")
-        val wantName = if (chat.name.isBlank() || chat.name == acc.jid) "Saved Messages" else chat.name
+        val targetJid = if (acc.isMatrix) {
+            val ms = matrixSession(accountId) ?: return null
+            ms.getOrCreateSavedMessagesRoom().getOrNull() ?: return null
+        } else {
+            acc.jid
+        }
+        val existed = dao.chat(accountId, targetJid) != null
+        var chat = openChatWith(accountId, targetJid, "chat")
+        val wantName = if (chat.name.isBlank() || chat.name == targetJid) "Saved Messages" else chat.name
         val wantPinned = if (!existed) true else chat.pinned
-        dao.deleteRequest(accountId, acc.jid)
-        if (chat.name != wantName || chat.pinned != wantPinned || chat.archived || chat.isRequest) {
-            chat = chat.copy(name = wantName, pinned = wantPinned, archived = false, isRequest = false)
+        dao.deleteRequest(accountId, targetJid)
+        val wantEnc = if (acc.isMatrix) "matrix_e2ee" else chat.encryption
+        if (chat.name != wantName || chat.pinned != wantPinned || chat.archived || chat.isRequest || chat.encryption != wantEnc) {
+            chat = chat.copy(name = wantName, pinned = wantPinned, archived = false, isRequest = false, encryption = wantEnc)
             dao.updateChat(chat)
         }
         return chat
@@ -661,6 +896,9 @@ class WardCore private constructor(val context: Context) {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     suspend fun sendFile(chat: ChatEntity, uri: Uri, caption: String = ""): MessageEntity? {
         val session = sessions[chat.accountId] ?: return null
+        if (session is MatrixSession) {
+            // Prepare file then delegate to MatrixSession
+        }
         var name = queryName(uri) ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
         var mime = context.contentResolver.getType(uri) ?: org.ward.android.xmpp.guessMime(name)
         val safeTmpName = name.replace(Regex("[\\\\/\\u0000]"), "_").take(120)
@@ -696,7 +934,11 @@ class WardCore private constructor(val context: Context) {
                                 else Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
                             val format = when {
                                 mime == "image/png" -> Bitmap.CompressFormat.PNG
-                                mime == "image/webp" -> Bitmap.CompressFormat.WEBP
+                                mime == "image/webp" -> if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                    Bitmap.CompressFormat.WEBP_LOSSY
+                                } else {
+                                    @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+                                }
                                 else -> Bitmap.CompressFormat.JPEG
                             }
                             val compressed = File(context.cacheDir, "compressed-${tmp.name}")
@@ -789,6 +1031,11 @@ class WardCore private constructor(val context: Context) {
         val uploadName = if (name.substringAfterLast('.', "").isBlank() && mimeExtension != null) {
             "$name.$mimeExtension"
         } else name
+        if (session is MatrixSession) {
+            session.sendMediaFile(chat, stored, tmp, uploadName, mime)
+            return stored
+        }
+        val xmpp = session as? XmppSession ?: return fail("Unsupported backend")
         var link = ""
         var fileEncrypted = false
         if (encryptedChat) {
@@ -801,7 +1048,7 @@ class WardCore private constructor(val context: Context) {
                     // Keep the original extension in the upload URL. Cheogram/Conversations infer the
                     // decrypted file type from that extension; an ".enc" suffix makes a photo look
                     // like an unknown file and leaves the receiver with no app to open it.
-                    runCatching { session.upload(enc, uploadName, "application/octet-stream") }.getOrNull()
+                    runCatching { xmpp.upload(enc, uploadName, "application/octet-stream") }.getOrNull()
                 } ?: return fail("Upload failed")
                 link = org.ward.android.util.FileCrypto.aesgcmUrl(https, keys.second, keys.first)
                 fileEncrypted = true
@@ -810,7 +1057,7 @@ class WardCore private constructor(val context: Context) {
             }
         } else {
             link = withContext(Dispatchers.IO) {
-                runCatching { session.upload(tmp, uploadName, mime) }.getOrNull()
+                runCatching { xmpp.upload(tmp, uploadName, mime) }.getOrNull()
             } ?: return fail("Upload failed")
         }
         val attachments = listOf(mapOf(
@@ -824,14 +1071,37 @@ class WardCore private constructor(val context: Context) {
     }
 
     /** A finished download that is already in the cache, without starting a transfer. */
-    fun cachedFile(url: String): File? = cachedFileForUrl(File(context.cacheDir, "files"), url)
+    fun cachedFile(url: String): File? {
+        if (url.isBlank()) return null
+        completedCacheIndex[url]?.takeIf { it.isFile && it.length() > 0L }?.let { return it }
+        return cachedFileForUrl(File(context.cacheDir, "files"), url)
+    }
 
-    private fun cachedFileForUrl(cache: File, url: String): File? =
-        cache.listFiles()?.firstOrNull {
+    private fun cachedFileForUrl(cache: File, url: String): File? {
+        if (url.isBlank()) return null
+        completedCacheIndex[url]?.takeIf { it.isFile && it.length() > 0L }?.let { return it }
+        val directAvatar = File(cache, org.ward.android.util.FileCrypto.cacheName(url, "avatar.png"))
+        if (directAvatar.isFile && directAvatar.length() > 0L) {
+            completedCacheIndex[url] = directAvatar
+            return directAvatar
+        }
+        val hit = cache.listFiles()?.firstOrNull {
             it.isFile && org.ward.android.util.FileCrypto.isCompleteCacheFile(it.name, url, it.length())
         }
+        if (hit != null) {
+            completedCacheIndex[url] = hit
+        }
+        return hit
+    }
 
-    suspend fun localFile(url: String, name: String, mime: String): File? {
+    suspend fun localFile(
+        url: String,
+        name: String,
+        mime: String,
+        matrixAccountId: Long = 0L,
+        matrixFileJson: String = "",
+        trackProgress: Boolean = true
+    ): File? {
         val cache = withContext(Dispatchers.IO) {
             File(context.cacheDir, "files").apply { mkdirs() }.also { dir ->
                 val noMedia = File(dir, ".nomedia")
@@ -849,7 +1119,9 @@ class WardCore private constructor(val context: Context) {
             if (current != null && !current.isCompleted) {
                 current
             } else {
-                scope.async(Dispatchers.IO) { downloadToCache(cache, url, name) }
+                scope.async(Dispatchers.IO) {
+                    downloadToCache(cache, url, name, matrixAccountId, matrixFileJson, trackProgress)
+                }
             }
         } ?: return cachedFileForUrl(cache, url)
         if (job.isCompleted) downloadJobs.remove(url, job)
@@ -857,11 +1129,61 @@ class WardCore private constructor(val context: Context) {
         return job.await()
     }
 
-    private suspend fun downloadToCache(cache: File, url: String, name: String): File? {
+    private suspend fun downloadToCache(
+        cache: File,
+        url: String,
+        name: String,
+        matrixAccountId: Long = 0L,
+        matrixFileJson: String = "",
+        trackProgress: Boolean = true
+    ): File? {
         // Close the race where another caller finished between our initial lookup and starting
         // this job: reuse the completed file instead of downloading it again.
         cachedFileForUrl(cache, url)?.let { return it }
         val out = File(cache, org.ward.android.util.FileCrypto.cacheName(url, name))
+        if (url.startsWith("mxc://")) {
+            if (trackProgress) downloadProgress.update { it + (url to 0f) }
+            return try {
+                withContext(Dispatchers.IO) {
+                    var session = (sessions[matrixAccountId] as? MatrixSession)
+                        ?: sessions.values.filterIsInstance<MatrixSession>().firstOrNull { it.nativeHandle != 0L }
+                    var waited = 0
+                    while ((session == null || session.nativeHandle == 0L) && waited < 8000) {
+                        delay(200)
+                        waited += 200
+                        session = (sessions[matrixAccountId] as? MatrixSession)
+                            ?: sessions.values.filterIsInstance<MatrixSession>().firstOrNull { it.nativeHandle != 0L }
+                    }
+                    val h = session?.nativeHandle ?: 0L
+                    if (h == 0L || !MatrixBridge.isAvailable) return@withContext null
+                    val part = File(cache, out.name + ".part")
+                    val resRaw = mxcDownloadSemaphore.withPermit {
+                        part.delete()
+                        MatrixBridge.downloadMedia(h, url, part.absolutePath, matrixFileJson)
+                    }
+                    val resObj = runCatching {
+                        gson.fromJson(resRaw, com.google.gson.JsonObject::class.java)
+                    }.getOrNull()
+                    val err = resObj?.get("error")?.asString
+                    if (!err.isNullOrBlank() || !part.isFile || part.length() <= 0L) {
+                        part.delete()
+                        return@withContext null
+                    }
+                    out.delete()
+                    if (!part.renameTo(out)) {
+                        part.copyTo(out, overwrite = true)
+                        part.delete()
+                    }
+                    completedCacheIndex[url] = out
+                    if (trackProgress) downloadProgress.update { it + (url to 1f) }
+                    out
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (trackProgress) downloadProgress.update { it - url }
+            }
+        }
         val link = org.ward.android.util.FileCrypto.parse(url)
         // Keep a partial transfer around so a large file that drops near the end resumes with a
         // Range request instead of downloading the whole thing again.
@@ -873,7 +1195,7 @@ class WardCore private constructor(val context: Context) {
                 var existing = if (raw.isFile) raw.length() else 0L
                 val connection = (URL(source).openConnection() as java.net.HttpURLConnection).apply {
                     connectTimeout = 15_000
-                    readTimeout = 30_000
+                    readTimeout = 60_000
                 }
                 try {
                     if (existing > 0L) connection.setRequestProperty("Range", "bytes=$existing-")
@@ -922,10 +1244,10 @@ class WardCore private constructor(val context: Context) {
                 if (link != null) {
                     try {
                         org.ward.android.util.FileCrypto.decrypt(raw, part, link.key, link.iv)
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
                         part.delete()
                         raw.delete()
-                        throw e
+                        throw t
                     }
                     raw.delete()
                 } else if (!raw.renameTo(part)) {
@@ -937,10 +1259,14 @@ class WardCore private constructor(val context: Context) {
                     part.copyTo(out, overwrite = true)
                     part.delete()
                 }
+                completedCacheIndex[url] = out
                 downloadProgress.update { it + (url to 1f) }
                 out
             }
-        } catch (_: Exception) {
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            android.util.Log.w("WardCore", "Attachment download failed for $name: ${t.javaClass.simpleName}: ${t.message}")
             null
         } finally {
             downloadProgress.update { it - url }
@@ -987,11 +1313,12 @@ class WardCore private constructor(val context: Context) {
     suspend fun retract(chat: ChatEntity, msg: MessageEntity, forEveryone: Boolean) {
         if (forEveryone) {
             val session = sessions[chat.accountId]
+            val xmpp = session as? XmppSession
             val mine = msg.direction == 1 ||
                 (chat.isGroup && chat.ourNick.isNotBlank() && msg.sender.equals(chat.ourNick, ignoreCase = true))
-            if (chat.isGroup && !mine && session?.isModerator(chat) == true && session.supportsModeration(chat)) {
+            if (chat.isGroup && !mine && xmpp?.isModerator(chat) == true && xmpp.supportsModeration(chat)) {
                 // Only mark it retracted if the room accepted the moderation request.
-                if (session.moderateMessage(chat, msg)) dao.updateMessage(msg.copy(retracted = 1))
+                if (xmpp.moderateMessage(chat, msg)) dao.updateMessage(msg.copy(retracted = 1))
             } else {
                 session?.sendRetraction(chat, msg)
                 dao.updateMessage(msg.copy(retracted = 1))
@@ -1015,7 +1342,7 @@ class WardCore private constructor(val context: Context) {
     val xml: StateFlow<List<XmlLogEntry>> = _xml
     val downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
 
-    fun sendRawXml(accountId: Long, xml: String): Boolean = sessions[accountId]?.sendRaw(xml) ?: false
+    fun sendRawXml(accountId: Long, xml: String): Boolean = xmppSession(accountId)?.sendRaw(xml) ?: false
 
     suspend fun shutdown() {
         sessions.values.forEach { it.stop() }
@@ -1031,10 +1358,14 @@ class WardCore private constructor(val context: Context) {
     }
 }
 
+internal fun shouldUpdateChatPreview(curLastActivity: Long, curPreview: String, msgTimestamp: Long): Boolean =
+    curLastActivity == 0L || curPreview.isBlank() || msgTimestamp >= curLastActivity
+
 data class XmlLogEntry(val time: Long, val accountId: Long, val incoming: Boolean, val text: String, val id: Long = 0L)
 data class ReactionSet(val emoji: List<String>, val who: String, val mine: Boolean)
+private val reactionsGson = Gson()
 fun parseReactions(json: String): List<ReactionSet> = runCatching {
-    WardCore.get().gson.fromJson<List<ReactionSet>>(json, object : TypeToken<List<ReactionSet>>() {}.type)
+    reactionsGson.fromJson<List<ReactionSet>>(json, object : TypeToken<List<ReactionSet>>() {}.type)
 }.getOrNull() ?: emptyList()
 
 object NsAdmin {

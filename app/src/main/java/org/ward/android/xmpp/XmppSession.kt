@@ -67,6 +67,7 @@ import org.ward.android.ReactionSet
 import org.ward.android.parseReactions
 import org.ward.android.xmpp.OpenPgp
 import org.ward.android.data.*
+import org.ward.android.protocol.AccountBackend
 import org.ward.android.util.JidUtil
 import org.ward.android.util.TimeUtil
 import org.ward.omemo2.signal.IdentityKeyPair
@@ -95,7 +96,7 @@ private const val AVATAR_DATA_NS = "urn:xmpp:avatar:data"
 data class OccupantInfo(val nick: String, val jid: String, val role: String, val affiliation: String,
                         val status: String = "", val isSelf: Boolean = false)
 
-class XmppSession(internal val core: WardCore, var account: AccountEntity, private val password: String) {
+class XmppSession(internal val core: WardCore, override var account: AccountEntity, private val password: String) : AccountBackend {
     companion object {
         private val omemoSetupLock = Any()
         @Volatile private var signalOmemoSetupDone = false
@@ -108,7 +109,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     @Volatile private var running = false
     @Volatile var connection: XMPPTCPConnection? = null
         private set
-    @Volatile var online = false
+    @Volatile override var online = false
         private set
     @Volatile var omemo: OmemoManager? = null
         private set
@@ -160,16 +161,16 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
 
     private fun opt(key: String, def: String = "") = options[key] ?: def
 
-    fun isAlive(): Boolean = running && scope.isActive
+    override fun isAlive(): Boolean = running && scope.isActive
 
-    fun start() {
+    override fun start() {
         if (running) return
         if (!scope.isActive) scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
         running = true
         scope.launch { connectLoop() }
     }
 
-    fun stop() {
+    override fun stop() {
         running = false
         online = false
         sessionConfigured = false
@@ -183,6 +184,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         scope.cancel()
         core.onState(account.id, ConnectionState("offline"))
     }
+
+    override fun startCall(chat: ChatEntity, video: Boolean) = call.start(chat, video)
 
     private suspend fun connectLoop() {
         while (running) {
@@ -478,6 +481,10 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             } else {
                 core.dao.insertContact(c.copy(presence = showOf(p), status = p.status ?: ""))
                 probePeerCapabilities(c.jid, specificFullJid = p.from?.toString())
+                val hash = vcardPhotoHash(p)
+                if (hash.isNotBlank() && !avatarHashCached(hash)) {
+                    fetchVCardAvatar(c.jid, hash)
+                }
             }
         }
     }
@@ -1066,7 +1073,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     // ============================================================ incoming messages
     private fun processMessage(msg: Message, directionOverride: Int?, decryptedBody: String? = null,
                                senderDevice: Long = 0, trust: String = "", encrypted: String = "",
-                               timestampOverride: Long? = null, silentOverride: Boolean = false) {
+                               timestampOverride: Long? = null, silentOverride: Boolean = false,
+                               isHistory: Boolean = false) {
         if (!online) {
             core.addXmlLog(account.id, false, "Dropped message from ${msg.from}: session is offline")
             return
@@ -1104,12 +1112,16 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val chat = core.ensureChat(account.id, jid, "chat")
             if (target != null) {
                 val old = core.findRef(chat.id, target)
-                if (old != null) core.dao.updateMessage(old.copy(body = body.stripReplyQuote(reply), edited = true))
+                if (old != null && canModifyDirectMessage(old.direction, outgoing)) {
+                    core.dao.updateMessage(old.copy(body = body.stripReplyQuote(reply), edited = true))
+                }
                 return@launch
             }
             if (retract != null) {
                 val old = core.findRef(chat.id, retract)
-                if (old != null) core.dao.updateMessage(old.copy(retracted = 1))
+                if (old != null && canModifyDirectMessage(old.direction, outgoing)) {
+                    core.dao.updateMessage(old.copy(retracted = 1))
+                }
                 return@launch
             }
             if (reactions != null) {
@@ -1170,12 +1182,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val id = core.dao.insertMessage(msgEntity)
             if (id < 0) return@launch
             val stored = msgEntity.copy(id = id)
-            core.touchChat(chatNow, stored, outgoing = outgoing)
-            if (!chatNow.isGroup) {
+            core.touchChat(chatNow, stored, outgoing = outgoing, isHistory = isHistory)
+            if (!isHistory && !chatNow.isGroup) {
                 scope.launch { runCatching { core.maybeRespondToRemoteLocate(chatNow, account, stored) } }
             }
             val active = core.isChatActive(chatNow.id)
-            if (!outgoing && active) {
+            if (!isHistory && !outgoing && active) {
                 if (core.settings.bool("chats.send_receipts")) sendReceipt(chatNow, stanzaId)
                 if (core.settings.bool("chats.send_markers")) sendDisplayed(chatNow, stored)
                 core.dao.updateChat(chatNow.copy(unread = 0, mentions = 0, lastReadId = id))
@@ -1188,6 +1200,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
 
 
     fun isWardPeer(bareJid: String): Boolean = wardPeers[bareJid] == true
+
+    override fun probePeerCapabilities(bareJid: String) = probePeerCapabilities(bareJid, false, null)
 
     fun probePeerCapabilities(bareJid: String, forceRefresh: Boolean = false, specificFullJid: String? = null) {
         val conn = connection ?: return
@@ -1447,7 +1461,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     private suspend fun markReceipt(stanzaId: String, delivered: Boolean = false, displayed: Boolean = false) {
-        val chats = core.dao.chatsNow()
+        val chats = core.dao.chatsNow().filter { it.accountId == account.id }
         for (chat in chats) {
             val m = core.findRef(chat.id, stanzaId) ?: continue
             if (m.direction != 1) continue
@@ -1501,6 +1515,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     // ============================================================ group chat
+    override fun joinRoom(chat: ChatEntity) = joinRoom(chat, "", "")
+
     fun joinRoom(chat: ChatEntity, nick: String = "", password: String = "") {
         scope.launch { joinRoomNow(chat, nick, password) }
     }
@@ -1591,13 +1607,17 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
 
     private fun processGroupMessage(muc: MultiUserChat, msg: Message, decryptedBody: String? = null,
                                     senderDevice: Long = 0, encrypted: String = "",
-                                    selfNick: String = muc.nickname?.toString().orEmpty()) {
+                                    selfNick: String = muc.nickname?.toString().orEmpty(),
+                                    timestampOverride: Long? = null,
+                                    isHistory: Boolean = false) {
         val roomJid = muc.room.toString()
         val nick = msg.from?.resourceOrNull?.toString()
         val body = decryptedBody ?: msg.body ?: ""
         if (decryptedBody == null && isClientFallbackNotice(body)) return
         val stanzaId = msg.stanzaId ?: JidUtil.randomId()
-        val timestamp = (msg.getExtension("delay", Ns.DELAY) as? DelayInformation)?.stamp?.time ?: System.currentTimeMillis()
+        val timestamp = timestampOverride
+            ?: (msg.getExtension("delay", Ns.DELAY) as? DelayInformation)?.stamp?.time
+            ?: System.currentTimeMillis()
         val reply = msg.ext("reply", Ns.REPLY)
         val target = msg.ext("replace", Ns.CORRECT)?.getAttributeValue("id")
         val retractEl = msg.ext("retract", Ns.RETRACT)
@@ -1613,12 +1633,20 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             if (retract != null) {
                 // XEP-0424/XEP-0425 retractions can come from the room itself (no resource).
                 val moderated = retractEl?.getElements()?.any { it.elementName == "moderated" } == true
-                core.findRef(chat.id, retract)?.let { core.dao.updateMessage(it.copy(retracted = if (moderated) 3 else 1)) }
+                core.findRef(chat.id, retract)?.let { old ->
+                    if (canModifyGroupMessage(old.sender, nick, moderated || nick == null)) {
+                        core.dao.updateMessage(old.copy(retracted = if (moderated) 3 else 1))
+                    }
+                }
                 return@launch
             }
             val senderNick = nick ?: return@launch
             if (target != null) {
-                core.findRef(chat.id, target)?.let { core.dao.updateMessage(it.copy(body = body.stripReplyQuote(reply), edited = true)) }
+                core.findRef(chat.id, target)?.let { old ->
+                    if (canModifyGroupMessage(old.sender, senderNick, isModeratorAction = false)) {
+                        core.dao.updateMessage(old.copy(body = body.stripReplyQuote(reply), edited = true))
+                    }
+                }
                 return@launch
             }
             if (reactions != null) {
@@ -1632,7 +1660,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 core.dao.updateMessage(old.copy(reactionsJson = gson.toJson(list)))
                 return@launch
             }
-            if (body.isBlank()) return@launch
+            if (body.isBlank() && attachments.isEmpty()) return@launch
             val occ = msg.from?.asEntityFullJidIfPossible()?.let { muc.getOccupant(it)?.jid?.toString() } ?: ""
             val cleanBody = bodyWithoutAttachmentUrls(body, attachments)
             val msgEntity = MessageEntity(chatId = chat.id, stanzaId = stanzaId,
@@ -1647,8 +1675,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val id = core.dao.insertMessage(msgEntity)
             if (id >= 0) {
                 val stored = msgEntity.copy(id = id)
-                core.touchChat(chat, stored, outgoing = msgEntity.direction == 1)
-                if (core.isChatActive(chat.id) && msgEntity.direction == 0) {
+                core.touchChat(chat, stored, outgoing = msgEntity.direction == 1, isHistory = isHistory)
+                if (!isHistory && core.isChatActive(chat.id) && msgEntity.direction == 0) {
                     if (core.settings.bool("chats.send_markers")) sendDisplayed(chat, stored)
                     core.dao.updateChat(chat.copy(unread = 0, mentions = 0, lastReadId = id))
                 }
@@ -1659,14 +1687,14 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    fun leaveRoom(chat: ChatEntity) {
+    override fun leaveRoom(chat: ChatEntity) {
         scope.launch {
             rooms.remove(chat.jid)?.let { runCatching { it.leave() } }
             core.dao.updateChat(chat.copy(joined = false))
         }
     }
 
-    fun setSubject(chat: ChatEntity, subject: String) {
+    override fun setSubject(chat: ChatEntity, subject: String) {
         scope.launch { rooms[chat.jid]?.changeSubject(subject); core.dao.updateChat(chat.copy(subject = subject)) }
     }
     fun changeNick(chat: ChatEntity, nick: String) {
@@ -1675,6 +1703,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             core.dao.updateChat(chat.copy(ourNick = nick))
         }
     }
+    override fun invite(chat: ChatEntity, jid: String) = invite(chat, jid, "")
     fun invite(chat: ChatEntity, jid: String, reason: String = "") {
         scope.launch { runCatching { rooms[chat.jid]?.invite(JidCreate.entityBareFrom(jid), reason) } }
     }
@@ -1706,7 +1735,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    fun createGroup(chat: ChatEntity, name: String, preset: String, invitees: List<String>, description: String) {
+    override fun createGroup(chat: ChatEntity, name: String, preset: String, invitees: List<String>, description: String) {
         scope.launch {
             try {
                 val conn = connection ?: throw IllegalStateException("Not connected")
@@ -1839,7 +1868,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     // ============================================================ outgoing
-    fun sendChat(chat: ChatEntity, entity: MessageEntity) {
+    override fun sendChat(chat: ChatEntity, entity: MessageEntity) {
         scope.launch { sendChatNow(chat, entity) }
     }
 
@@ -1923,8 +1952,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val atts: List<Map<String, Any>> = gson.fromJson(entity.attachmentsJson, type) ?: emptyList()
             atts.firstOrNull()?.let { a ->
                 builder.addFileSharing(a["url"]?.toString() ?: "", a["name"]?.toString() ?: entity.body,
-                    a["mime"]?.toString() ?: "", (a["size"] as? Number)?.toLong() ?: 0,
-                    encrypted = payload != null)
+                    a["mime"]?.toString() ?: "", (a["size"] as? Number)?.toLong() ?: 0)
             }
         }
         builder.addHint("store")
@@ -1938,9 +1966,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    private fun buildSceContent(chat: ChatEntity, entity: MessageEntity): String {
+    private fun buildSceContent(chat: ChatEntity, entity: MessageEntity, replaceTargetId: String? = null): String {
         val sb = StringBuilder()
         sb.append("<body xmlns='jabber:client'>").append(xmlEscape(entity.body)).append("</body>")
+        if (!replaceTargetId.isNullOrBlank()) {
+            sb.append("<replace xmlns='").append(Ns.CORRECT).append("' id='").append(xmlEscape(replaceTargetId)).append("'/>")
+        }
         if (entity.rawJson.contains("\"silent\":true")) {
             sb.append("<silent xmlns='").append(Ns.SILENT).append("'/>")
         }
@@ -1961,8 +1992,12 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         return omemo
     }
 
-    private suspend fun tryEncrypt(chat: ChatEntity, entity: MessageEntity): EncryptedPayload? {
-        if (chat.encryption == "off") return null
+    private suspend fun tryEncrypt(
+        chat: ChatEntity,
+        entity: MessageEntity,
+        replaceTargetId: String? = null,
+    ): EncryptedPayload? {
+        if (chat.encryption in listOf("off", "plain")) return null
         if (chat.encryption == "pgp") {
             if (!core.settings.bool("pgp.enabled")) throw IllegalStateException("OpenPGP is turned off in Preferences > Encryption")
             val secret = OpenPgp.loadSecret(core, account.id) ?: throw IllegalStateException("Generate an OpenPGP key in the account settings first")
@@ -1979,10 +2014,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             return EncryptedPayload.Pgp(android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP))
         }
         val effective = core.effectiveEncryption(chat, account)
+        if (effective in listOf("off", "plain")) return null
         if (effective == "pq") {
             val pqSvc = pq
             if (pqSvc != null && !chat.isGroup) {
-                val content = buildSceContent(chat, entity)
+                val content = buildSceContent(chat, entity, replaceTargetId)
                 try {
                     return EncryptedPayload.Pq(pqSvc.encryptContent(chat.jid, content))
                 } catch (e: PqOnlyThisDeviceException) {
@@ -1997,7 +2033,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 throw IllegalStateException("Ward PQ is not ready or not supported for this chat.")
             }
         }
-        if (effective != "omemo" && effective != "pq") return null
+        if (effective != "omemo" && effective != "pq") {
+            throw IllegalStateException("Unsupported encryption policy '$effective'; refusing to send unencrypted.")
+        }
         // Default is OMEMO (legacy). OMEMO 2 is used only when this chat explicitly selects it:
         // never sneak it in under "Default", and never silently fall back to legacy when the
         // user asked for OMEMO 2.
@@ -2005,7 +2043,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             if (chat.isGroup)
                 throw IllegalStateException("OMEMO 2 group chats are not supported yet. Choose Default (OMEMO) for this group.")
             val o2 = omemo2 ?: throw IllegalStateException("OMEMO 2 is not ready on this device yet. Try again in a moment.")
-            val content = buildSceContent(chat, entity)
+            val content = buildSceContent(chat, entity, replaceTargetId)
             val xml = try { o2.encryptContent(chat.jid, content) } catch (e: Exception) {
                 core.addXmlLog(account.id, false, "OMEMO 2 encrypt failed: ${e.message}"); null
             } ?: throw IllegalStateException(
@@ -2048,10 +2086,6 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                         "name" to name, "mime" to mime, "size" to size, "encrypted" to encryptedFile))))
                 val sent = if (enc) tryEncrypt(chat, sendEntity) else null
                 val msg = buildBaseMessage(chat, sendEntity, sent)
-                if (!enc && encryptedFile) {
-                    // aesgcm in a plaintext chat: keep the URL as an OOB fallback
-                    msg.addFileSharing(url, name, mime, size, encrypted = true)
-                }
                 if (chat.isGroup) rooms[chat.jid]?.sendMessage(msg) else conn.sendStanza(msg)
                 core.dao.updateMessage(entity.copy(status = 1, encryption = when (sent) {
                     is EncryptedPayload.Omemo -> "omemo"; is EncryptedPayload.Omemo2 -> "omemo2"
@@ -2075,7 +2109,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    fun sendDisplayed(chat: ChatEntity, entity: MessageEntity) {
+    override fun sendDisplayed(chat: ChatEntity, entity: MessageEntity) {
         val ref = if (chat.isGroup) entity.stanzaId.orEmpty() else entity.msgId.ifBlank { entity.stanzaId.orEmpty() }
         if (ref.isBlank()) return
         scope.launch {
@@ -2119,7 +2153,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         return true
     }
 
-    fun sendReaction(chat: ChatEntity, entity: MessageEntity, emojis: List<String>) {
+    override fun sendReaction(chat: ChatEntity, entity: MessageEntity, emojis: List<String>) {
         val target = if (chat.isGroup) entity.stanzaId.orEmpty() else entity.originId.ifBlank { entity.msgId }
         if (target.isBlank()) return
         scope.launch {
@@ -2130,7 +2164,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                     append("</reactions>")
                 }
                 if (sendEncrypted2Content(chat, reactions)) return@runCatching
-                if (chat.encryption == "omemo2") return@runCatching
+                val eff = core.effectiveEncryption(chat, account)
+                if (chat.encryption == "omemo2" || eff == "pq") return@runCatching
                 val conn = connection ?: return@runCatching
                 val b = StanzaBuilder.buildMessage().ofType(if (chat.isGroup) Message.Type.groupchat else Message.Type.chat).to(chat.jid)
                 b.setBody("")
@@ -2142,30 +2177,71 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    fun sendEdit(chat: ChatEntity, entity: MessageEntity, text: String) {
+    override fun sendEdit(chat: ChatEntity, entity: MessageEntity, text: String) {
         val target = entity.originId.ifBlank { entity.msgId }
+        if (target.isBlank()) return
         scope.launch {
             runCatching {
-                val content = "<body xmlns='jabber:client'>" + xmlEscape(text) + "</body>" +
-                    "<replace xmlns='" + Ns.CORRECT + "' id='" + xmlEscape(target) + "'/>"
-                if (sendEncrypted2Content(chat, content)) return@runCatching
-                if (chat.encryption == "omemo2") return@runCatching
                 val conn = connection ?: return@runCatching
-                val b = StanzaBuilder.buildMessage().ofType(if (chat.isGroup) Message.Type.groupchat else Message.Type.chat).to(chat.jid)
-                b.setBody(text); b.addCorrection(target); b.addOriginId(JidUtil.randomId()); b.addMarkdown(); b.addHint("store")
+                val editEntity = entity.copy(body = text, replyTo = "", attachmentsJson = "[]", rawJson = "")
+                val payload = try {
+                    tryEncrypt(chat, editEntity, replaceTargetId = target)
+                } catch (_: PqOnlyThisDeviceException) {
+                    return@runCatching
+                }
+                val b = StanzaBuilder.buildMessage()
+                    .ofType(if (chat.isGroup) Message.Type.groupchat else Message.Type.chat)
+                    .to(chat.jid)
+                b.addOriginId(JidUtil.randomId())
+                b.addMarkdown()
+                when (payload) {
+                    is EncryptedPayload.Pq -> {
+                        b.addExtension(RawExtension("encrypted", Ns.PQ, payload.xml))
+                        b.addEmojiEncryption(Ns.PQ, PqService.EME_NAME)
+                        b.setBody(PqService.FALLBACK_BODY)
+                    }
+                    is EncryptedPayload.Omemo2 -> {
+                        b.addExtension(RawExtension("encrypted", Ns.OMEMO2, payload.xml))
+                        b.addEmojiEncryption(Ns.OMEMO2, "OMEMO")
+                    }
+                    is EncryptedPayload.Omemo -> {
+                        b.addExtension(payload.message.element)
+                        b.addEmojiEncryption(
+                            if (payload.message.element is OmemoElement) Ns.OMEMO else Ns.OMEMO2,
+                            "OMEMO",
+                        )
+                        b.addCorrection(target)
+                    }
+                    is EncryptedPayload.Pgp -> {
+                        b.addExtension(RawExtension("openpgp", Ns.OPENPGP,
+                            "<openpgp xmlns='${Ns.OPENPGP}'>${payload.base64}</openpgp>"))
+                        b.addEmojiEncryption(Ns.OPENPGP, "OpenPGP for XMPP")
+                        b.setBody("This message is encrypted with OpenPGP (XEP-0374).")
+                        b.addCorrection(target)
+                    }
+                    null -> {
+                        // Only reachable when encryption is explicitly Off for this chat/account.
+                        b.setBody(text)
+                        b.addCorrection(target)
+                    }
+                }
+                b.addHint("store")
                 val msg = b.build()
                 if (chat.isGroup) rooms[chat.jid]?.sendMessage(msg) else conn.sendStanza(msg)
+            }.onFailure { e ->
+                core.addXmlLog(account.id, false, "Edit not sent (encryption failed): ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
 
-    fun sendRetraction(chat: ChatEntity, entity: MessageEntity) {
+    override fun sendRetraction(chat: ChatEntity, entity: MessageEntity) {
         val target = if (chat.isGroup) (entity.stanzaId.orEmpty().ifBlank { entity.originId }) else (entity.originId.ifBlank { entity.msgId })
         scope.launch {
             runCatching {
                 val content = "<retract xmlns='" + Ns.RETRACT + "' id='" + xmlEscape(target) + "'/>"
                 if (sendEncrypted2Content(chat, content)) return@runCatching
-                if (chat.encryption == "omemo2") return@runCatching
+                val eff = core.effectiveEncryption(chat, account)
+                if (chat.encryption == "omemo2" || eff == "pq") return@runCatching
                 val conn = connection ?: return@runCatching
                 val b = StanzaBuilder.buildMessage().ofType(if (chat.isGroup) Message.Type.groupchat else Message.Type.chat).to(chat.jid)
                 b.setBody("This person attempted to retract a previous message, but it's unsupported by your client.")
@@ -2201,7 +2277,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }.getOrDefault(false)
     }
 
-    fun sendTyping(chat: ChatEntity, state: String) {
+    override fun sendTyping(chat: ChatEntity, state: String) {
         if (!core.settings.bool("chats.send_typing")) return
         scope.launch {
             runCatching {
@@ -2215,7 +2291,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     private suspend fun flushOutbox() {
-        val chats = core.dao.chatsNow()
+        val chats = core.dao.chatsNow().filter { it.accountId == account.id }
         for (chat in chats) {
             val msgs = core.dao.messagesNow(chat.id, 500).reversed()
                 .filter { it.direction == 1 && it.status == 0 && it.kind != "file" && !it.attachmentsJson.contains("\"pending\"") }
@@ -2224,8 +2300,8 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
     // ============================================================ MAM
-    private suspend fun syncMam(conn: XMPPConnection) {
-        if (mamSynced) return
+    private suspend fun syncMam(conn: XMPPConnection, force: Boolean = false) {
+        if (mamSynced && !force) return
         mamSynced = true
         try {
             val mam = MamManager.getInstanceFor(conn)
@@ -2298,7 +2374,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                         for (child in c.children) msg.addExtension(child)
                         processMessage(msg, directionOverride = null, decryptedBody = c.body,
                             senderDevice = c.deviceId.toLong(), trust = c.trust, encrypted = "omemo2",
-                            timestampOverride = delay)
+                            timestampOverride = delay, isHistory = true)
                     }
                 }
             } else if (hasEncryptedElement(raw, Ns.PQ)) {
@@ -2308,13 +2384,14 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                         for (child in c.children) msg.addExtension(child)
                         processMessage(msg, directionOverride = null, decryptedBody = c.body,
                             senderDevice = c.deviceId, trust = c.trust, encrypted = "pq",
-                            timestampOverride = delay)
+                            timestampOverride = delay, isHistory = true)
                     }
                 }
             } else if (decrypted != null && i < decrypted.size && decrypted[i].isOmemoMessage) {
                 val d = decrypted[i].omemoMessage
                 processMessage(msg, directionOverride = null, decryptedBody = d.body,
-                    senderDevice = d.senderDevice.deviceId.toLong(), encrypted = "omemo", timestampOverride = delay)
+                    senderDevice = d.senderDevice.deviceId.toLong(), encrypted = "omemo",
+                    timestampOverride = delay, isHistory = true)
             } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
                 isClientFallbackNotice(msg.body ?: "")) {
                 if (hasEncryptedElement(raw, Ns.OMEMO) || msg.getExtensionElement("encrypted", Ns.OMEMO) != null) {
@@ -2331,7 +2408,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 // An encrypted stanza we could not open for this device (or its plaintext fallback notice).
                 return@forEachIndexed
             } else {
-                processMessage(msg, directionOverride = null, timestampOverride = delay)
+                processMessage(msg, directionOverride = null, timestampOverride = delay, isHistory = true)
             }
         }
     }
@@ -2361,10 +2438,18 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             else processMam(query.page.forwarded, decrypted)
         }
 
-        suspend fun hasNewMessages(): Boolean = query.page.forwarded.any { f ->
-            val msg = f.forwardedStanza
-            val ref = msg.stanzaId ?: msg.ext("origin-id", Ns.SID)?.getAttributeValue("id")
-            ref.isNullOrBlank() || core.dao.findByRef(chat.id, ref) == null
+        suspend fun hasNewMessages(): Boolean {
+            val mamResults = runCatching { query.mamResultExtensions }.getOrDefault(emptyList())
+            return query.page.forwarded.withIndex().any { (idx, f) ->
+                val msg = f.forwardedStanza
+                val mamId = mamResults.getOrNull(idx)?.id
+                val stanzaIdExt = msg.ext("stanza-id", Ns.SID)?.getAttributeValue("id")
+                val originIdExt = msg.ext("origin-id", Ns.SID)?.getAttributeValue("id")
+                val refs = listOfNotNull(stanzaIdExt, mamId, originIdExt, msg.stanzaId)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                refs.isEmpty() || refs.none { ref -> core.dao.findByRef(chat.id, ref) != null }
+            }
         }
 
         var pages = 0
@@ -2382,16 +2467,19 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         return pages
     }
 
-    suspend fun resyncAllChats(): String {
+    override suspend fun resyncAllChats(): String {
         if (historyResyncRunning) return "${account.jid}: a re-sync is already running"
         historyResyncRunning = true
         return try {
             connection?.let { conn ->
                 runCatching { syncPepBookmarks(conn) }
                 runCatching { joinBookmarks() }
+                // Always run account-level MAM catch-up so messages from new contacts or closed
+                // chats are discovered even if they aren't in the open chat list yet.
+                runCatching { syncMam(conn, force = true) }
             }
             val chats = core.dao.chatsNow().filter { it.accountId == account.id && it.open }
-            if (chats.isEmpty()) return "${account.jid}: no chats to re-sync"
+            if (chats.isEmpty()) return "${account.jid}: synced account archive."
             var synced = 0
             var skipped = 0
             for (chat in chats) {
@@ -2401,12 +2489,21 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             buildString {
                 append(account.jid).append(": re-synced ").append(synced).append(" chat")
                 if (synced != 1) append('s')
-                if (skipped > 0) append(", ").append(skipped).append(" skipped")
+                if (skipped > 0) append(", ").append(skipped).append(" up-to-date")
                 append('.')
             }
         } finally {
             historyResyncRunning = false
         }
+    }
+
+    override suspend fun resyncChat(chat: ChatEntity): String {
+        val conn = connection ?: return "${account.jid}: not connected."
+        if (!chat.isGroup) {
+            runCatching { syncMam(conn, force = true) }
+        }
+        val pages = runCatching { resyncChatArchive(chat) }.getOrDefault(0)
+        return "XMPP history synced ($pages page(s))"
     }
 
     fun syncChat(chat: ChatEntity) {
@@ -2415,7 +2512,17 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 val conn = connection ?: return@launch
                 val archiveJid = if (chat.isGroup) chat.jid else account.jid
                 val mam = MamManager.getInstanceFor(conn, JidCreate.from(archiveJid))
-                val query = mam.queryMostRecentPage(JidCreate.from(chat.jid), 80)
+                if (!mam.isSupported) return@launch
+                val query = if (chat.isGroup) {
+                    // Per XEP-0313 §4.1.2, MUC archives must NOT filter `with` to the bare room JID.
+                    val args = MamManager.MamQueryArgs.builder()
+                        .queryLastPage()
+                        .setResultPageSize(80)
+                        .build()
+                    mam.queryArchive(args)
+                } else {
+                    mam.queryMostRecentPage(JidCreate.from(chat.jid), 80)
+                }
                 val decrypted = if (omemoReady) {
                     runCatching { omemo?.decryptMamQueryResult(query) }.getOrNull()
                 } else null
@@ -2435,22 +2542,23 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         val selfNick = chat.ourNick.ifBlank { account.nickname.ifBlank { account.localpart } }
         forwarded.forEachIndexed { i, f ->
             val msg = f.forwardedStanza
+            val delay = f.delayInformation?.stamp?.time
             val raw = msg.toXML(XmlEnvironment.EMPTY).toString()
             if (hasEncryptedElement(raw, Ns.OMEMO2)) {
                 val c = omemo2?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     for (child in c.children) msg.addExtension(child)
-                    processGroupMessage(muc, msg, c.body, c.deviceId.toLong(), "omemo2", selfNick)
+                    processGroupMessage(muc, msg, c.body, c.deviceId.toLong(), "omemo2", selfNick, timestampOverride = delay, isHistory = true)
                 }
             } else if (hasEncryptedElement(raw, Ns.PQ)) {
                 val c = pq?.decrypt(msg, raw)
                 if (c != null && !c.empty) {
                     for (child in c.children) msg.addExtension(child)
-                    processGroupMessage(muc, msg, c.body, c.deviceId, "pq", selfNick)
+                    processGroupMessage(muc, msg, c.body, c.deviceId, "pq", selfNick, timestampOverride = delay, isHistory = true)
                 }
             } else if (decrypted != null && i < decrypted.size && decrypted[i].isOmemoMessage) {
                 val d = decrypted[i].omemoMessage
-                processGroupMessage(muc, msg, d.body, d.senderDevice.deviceId.toLong(), "omemo", selfNick)
+                processGroupMessage(muc, msg, d.body, d.senderDevice.deviceId.toLong(), "omemo", selfNick, timestampOverride = delay, isHistory = true)
             } else if (raw.contains(Ns.OMEMO) || raw.contains(Ns.EME) || msg.ext("encrypted", Ns.OMEMO) != null ||
                 isClientFallbackNotice(msg.body ?: "")) {
                 if (hasEncryptedElement(raw, Ns.OMEMO) || msg.getExtensionElement("encrypted", Ns.OMEMO) != null) {
@@ -2466,12 +2574,13 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 }
                 return@forEachIndexed
             } else {
-                processGroupMessage(muc, msg, selfNick = selfNick)
+                processGroupMessage(muc, msg, selfNick = selfNick, timestampOverride = delay, isHistory = true)
             }
         }
     }
 
     // ============================================================ rosters / requests / admin
+    override fun addContact(jid: String, name: String) = addContact(jid, name, "")
     fun addContact(jid: String, name: String, message: String = "") {
         scope.launch {
             runCatching {
@@ -2481,14 +2590,14 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             }
         }
     }
-    fun renameContact(jid: String, name: String) {
+    override fun renameContact(jid: String, name: String) {
         scope.launch {
             runCatching { roster?.getEntry(JidCreate.entityBareFrom(jid))?.name = name }
             val c = core.dao.contact(account.id, jid)
             if (c != null) core.dao.insertContact(c.copy(rosterName = name))
         }
     }
-    fun removeContact(jid: String) {
+    override fun removeContact(jid: String) {
         scope.launch {
             runCatching {
                 val bare = JidCreate.entityBareFrom(jid)
@@ -2507,7 +2616,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 
-    fun forgetDevice(jid: String, deviceId: Long, protocol: String) {
+    override fun forgetDevice(jid: String, deviceId: Long, protocol: String) {
         scope.launch(Dispatchers.IO) {
             runCatching {
                 when (protocol) {
@@ -2542,7 +2651,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         return mgr.repair()
     }
 
-    fun encryptionDiagnostics(): String = buildString {
+    override fun encryptionDiagnostics(): String = buildString {
         appendLine("=== ${account.jid} (${if (online) "online" else "offline"}) ===")
         val pqMgr = pq
         if (pqMgr != null) {
@@ -2627,7 +2736,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             store.removeOmemoIdentityKey(mgr.ownDevice, device)
         }
     }
-    fun acceptSubscription(jid: String) {
+    override fun acceptSubscription(jid: String) {
         scope.launch { runCatching {
             val conn = connection ?: return@runCatching
             roster?.let { Roster.getInstanceFor(conn) }
@@ -2635,10 +2744,10 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             val pp = Presence(Presence.Type.subscribe); pp.to = JidCreate.from(jid); conn.sendStanza(pp)
         } }
     }
-    fun declineSubscription(jid: String) {
+    override fun declineSubscription(jid: String) {
         scope.launch { runCatching { val p = Presence(Presence.Type.unsubscribed); p.to = JidCreate.from(jid); connection?.sendStanza(p) } }
     }
-    fun setBlocked(jid: String, block: Boolean) {
+    override fun setBlocked(jid: String, block: Boolean) {
         scope.launch {
             runCatching {
                 val conn = connection ?: return@runCatching
@@ -2648,7 +2757,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
             }
         }
     }
-    fun setPresence(show: String, status: String) {
+    override fun setPresence(show: String, status: String) {
         scope.launch {
             runCatching {
                 val type = if (show == "offline") Presence.Type.unavailable else Presence.Type.available
@@ -2663,7 +2772,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
     }
 
 
-    suspend fun loadDevices(jid: String) {
+    override suspend fun loadDevices(jid: String) {
         val mgr = omemo
         if (mgr != null) {
             val bare = try { JidCreate.entityBareFrom(jid) } catch (_: Exception) { null }
@@ -2700,6 +2809,9 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
                 }
             }
         }
+        pq?.let { p ->
+            runCatching { p.fetchDevices(jid, refresh = true) }
+        }
     }
 
     /**
@@ -2729,7 +2841,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
      * the devices the server still advertises (they may be other phones) but drop orphaned bundle
      * items and local key material that no longer belongs to any published device.
      */
-    suspend fun cleanUpDevices(): String = withContext(Dispatchers.IO) {
+    override suspend fun cleanUpDevices(): String = withContext(Dispatchers.IO) {
         val lines = mutableListOf<String>()
         val own = runCatching { JidCreate.entityBareFrom(account.jid) }.getOrNull()
 
@@ -2791,19 +2903,28 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
      * and local key material. Legacy OMEMO has no per-device API in Smack, so for legacy this
      * purges the published list down to this device (all other legacy devices are removed).
      */
-    suspend fun removeOwnDevice(deviceId: Long, protocol: String): String = withContext(Dispatchers.IO) {
-        if (protocol == "omemo2") {
-            val ok = omemo2?.removeOwnDevice(deviceId.toInt()) ?: false
-            if (!ok) return@withContext "Could not remove device $deviceId (not connected or the device list could not be published)."
-        } else {
-            val mgr = omemo ?: return@withContext "Legacy OMEMO is not connected."
-            runCatching { mgr.purgeDeviceList() }
-                .onFailure { return@withContext "Could not clean up legacy devices: ${it.message ?: "publish failed"}" }
+    override suspend fun removeOwnDevice(deviceId: Long, protocol: String): String = withContext(Dispatchers.IO) {
+        when (protocol) {
+            "pq" -> {
+                val ok = pq?.removeOwnDevice(deviceId) ?: false
+                if (!ok) return@withContext "Could not remove Ward PQ device $deviceId (not connected or the device list could not be published)."
+            }
+            "omemo2" -> {
+                val ok = omemo2?.removeOwnDevice(deviceId.toInt()) ?: false
+                if (!ok) return@withContext "Could not remove device $deviceId (not connected or the device list could not be published)."
+            }
+            else -> {
+                val mgr = omemo ?: return@withContext "Legacy OMEMO is not connected."
+                runCatching { mgr.purgeDeviceList() }
+                    .onFailure { return@withContext "Could not clean up legacy devices: ${it.message ?: "publish failed"}" }
+            }
         }
         core.dao.deleteDevice(account.id, account.jid, deviceId, protocol)
         loadDevices(account.jid)
         "Removed device $deviceId."
     }
+
+    override fun refreshDevices(jid: String) = refreshOmemoDevices(jid)
 
     fun refreshOmemoDevices(jid: String) {
         scope.launch(Dispatchers.IO) {
@@ -2846,7 +2967,7 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         if (parts.isEmpty()) "Refreshed: no published devices found" else "Refreshed: ${parts.joinToString(", ")}"
     }
 
-    fun trustDevice(jid: String, deviceId: Long, fingerprint: String, trusted: Boolean, protocol: String = "omemo") {
+    override fun trustDevice(jid: String, deviceId: Long, fingerprint: String, trusted: Boolean, protocol: String) {
         if (protocol == "pq") {
             scope.launch(Dispatchers.IO) {
                 runCatching { core.dao.setTrust(account.id, jid, deviceId, "pq", if (trusted) "verified" else "distrusted") }
@@ -3177,3 +3298,11 @@ class XmppSession(internal val core: WardCore, var account: AccountEntity, priva
         }
     }
 }
+
+/** XEP-0308 / XEP-0424 sender check for 1:1 chats: only the original author may edit or retract. */
+internal fun canModifyDirectMessage(oldDirection: Int, incomingIsOutgoing: Boolean): Boolean =
+    (incomingIsOutgoing && oldDirection == 1) || (!incomingIsOutgoing && oldDirection == 0)
+
+/** XEP-0308 / XEP-0424 / XEP-0425 sender check for MUC rooms. */
+internal fun canModifyGroupMessage(oldSender: String, actorNick: String?, isModeratorAction: Boolean): Boolean =
+    isModeratorAction || (actorNick != null && oldSender == actorNick)

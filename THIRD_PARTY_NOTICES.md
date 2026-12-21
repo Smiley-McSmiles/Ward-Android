@@ -14,6 +14,7 @@ the app relies on.
 
 | Component | Version | License | Source |
 | --- | --- | --- | --- |
+| vodozemac (via `ward-matrix-jni`) | 0.12 | Apache-2.0 | <https://github.com/matrix-org/vodozemac> |
 | dino/libomemo-java (libsignal-protocol fork) | v0.5.2 | GPL-3.0-only | <https://github.com/dino/libomemo-java> |
 | signal-protocol-java (via Smack) | 2.6.2 | GPL-3.0-only | <https://github.com/signalapp/libsignal-protocol-java> |
 | curve25519-java / curve25519-android (Dino fork) | 0.5.1 | GPL-3.0-only | <https://github.com/dino/curve25519-java> |
@@ -26,6 +27,27 @@ from `org.whispersystems.libsignal` into `org.ward.omemo2.signal` at build time
 by the `:omemo2` Gradle module. Its protobuf runtime is relocated to
 `org.ward.omemo2.protobuf` for the same reason. No prebuilt encryption JARs are
 checked into this repository.
+
+## Native Rust Matrix engine (`ward-matrix-jni`)
+
+`app/src/main/jniLibs/<abi>/libward_matrix_jni.so` (`arm64-v8a`, `armeabi-v7a`,
+`x86_64`) is built with `cargo-ndk` from
+[`Ward-Rust/crates/ward-matrix-jni`](https://github.com/Smiley-McSmiles/Ward-Rust).
+It bundles the MIT/Apache-2.0 Rust crates below:
+
+| Component | Version | License | Source |
+| --- | --- | --- | --- |
+| ward-matrix & ward-matrix-jni | 1.1.6 | MIT | <https://github.com/Smiley-McSmiles/Ward-Rust> |
+| vodozemac (Matrix Olm/Megolm E2EE) | 0.12 | Apache-2.0 | <https://github.com/matrix-org/vodozemac> |
+| jni (Rust JNI bindings) | 0.21 | MIT OR Apache-2.0 | <https://github.com/jni-rs/jni-rs> |
+| tokio | 1.54 | MIT | <https://github.com/tokio-rs/tokio> |
+| reqwest | 0.13 | MIT OR Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
+| tokio-tungstenite | 0.30 | MIT | <https://github.com/snapview/tokio-tungstenite> |
+| rusqlite (with bundled SQLite) | 0.43 | MIT | <https://github.com/rusqlite/rusqlite> |
+| rustls & ring | 0.23 | Apache-2.0 / ISC / MIT | <https://github.com/rustls/rustls> |
+| prost (Protocol Buffers) | 0.14 | Apache-2.0 | <https://github.com/tokio-rs/prost> |
+| serde & serde_json | 1.0 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| RustCrypto (`aes`, `aes-gcm`, `sha2`, `hmac`, `hkdf`, `pbkdf2`) & `dalek` (`ed25519-dalek`, `curve25519-dalek`, `x25519-dalek`) | — | MIT OR Apache-2.0 / BSD-3-Clause | <https://github.com/RustCrypto>, <https://github.com/dalek-cryptography> |
 
 ## Networking and messaging
 
@@ -40,12 +62,12 @@ checked into this repository.
 | Component | License | Source |
 | --- | --- | --- |
 | Jetpack Compose, Material 3, Activity, Lifecycle, Navigation | Apache-2.0 | <https://developer.android.com/jetpack/androidx> |
-| AndroidX Core, Room, WorkManager, DataStore, Security Crypto, WebKit, Emoji2, ExifInterface, Media3 | Apache-2.0 | <https://developer.android.com/jetpack/androidx> |
+| AndroidX Core, Browser (Custom Tabs), Room, WorkManager, DataStore, Security Crypto, WebKit, Emoji2, ExifInterface, Media3 | Apache-2.0 | <https://developer.android.com/jetpack/androidx> |
 | Coil | Apache-2.0 | <https://github.com/coil-kt/coil> |
 | WebRTC Android (`im.conversations.webrtc`) | 129.0.0 / Apache-2.0 | <https://github.com/conversations-im/webrtc-android> |
 | ZXing Core and ZXing Android Embedded | Apache-2.0 | <https://github.com/zxing/zxing>, <https://github.com/journeyapps/zxing-android-embedded> |
 | Gson | Apache-2.0 | <https://github.com/google/gson> |
-| Kotlin standard library and coroutines | Apache-2.0 | <https://github.com/JetBrains/kotlin> |
+| Kotlin standard library, coroutines, and serialization | Apache-2.0 | <https://github.com/JetBrains/kotlin> |
 
 The WebRTC build ships native libraries for the supported ABIs. These are
 fetched from Maven Central as a normal dependency; the app does not download
@@ -66,6 +88,6 @@ code at runtime.
 
 ## Build-only components
 
-Gradle, the Android Gradle Plugin, the Kotlin compiler and the Android SDK are
-used to build the app but are not part of its source. The Gradle wrapper is the
-standard one from the Gradle project.
+Gradle, the Android Gradle Plugin, the Kotlin compiler, the Android SDK/NDK,
+Rust, and `cargo-ndk` are used to build the app but are not part of its source.
+The Gradle wrapper is the standard one from the Gradle project.

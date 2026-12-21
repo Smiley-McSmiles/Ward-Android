@@ -16,6 +16,21 @@ import org.ward.android.util.JidUtil
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppViewModel(app: Application) : AndroidViewModel(app) {
+    data class ChatTimelineState(
+        val chatId: Long? = null,
+        val reversedMessages: List<MessageEntity> = emptyList(),
+        val totalCount: Int = 0,
+        val windowLimit: Int = INITIAL_MATRIX_WINDOW,
+        val loaded: Boolean = false
+    ) {
+        companion object {
+            const val INITIAL_MATRIX_WINDOW = 60
+            const val MATRIX_WINDOW_STEP = 60
+            const val INITIAL_XMPP_WINDOW = 400
+            const val XMPP_WINDOW_STEP = 400
+        }
+    }
+
     val core = WardCore.get()
     val settings = core.settings
     val accounts: StateFlow<List<AccountEntity>> = core.dao.accounts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -28,12 +43,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _selectedChat = MutableStateFlow<Long?>(null)
     val selectedChat: StateFlow<Long?> = _selectedChat
+    private val _messageWindowLimit = MutableStateFlow(ChatTimelineState.INITIAL_MATRIX_WINDOW)
     val selectedChatEntity: StateFlow<ChatEntity?> = _selectedChat.flatMapLatest { id ->
         if (id == null) flowOf(null) else core.dao.chatFlow(id)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-    val messages: StateFlow<List<MessageEntity>> = _selectedChat.flatMapLatest { id ->
-        if (id == null) flowOf(emptyList()) else core.dao.messages(id)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val timeline: StateFlow<ChatTimelineState> = _selectedChat.flatMapLatest { id ->
+        if (id == null) {
+            flowOf(ChatTimelineState())
+        } else {
+            val rowsFlow = _messageWindowLimit.flatMapLatest { lim ->
+                core.dao.messagesLatest(id, lim).map { rows -> rows to lim }
+            }
+            combine(rowsFlow, core.dao.messageCount(id)) { (rows, lim), count ->
+                ChatTimelineState(
+                    chatId = id,
+                    reversedMessages = rows.distinctBy { it.id },
+                    totalCount = count,
+                    windowLimit = lim,
+                    loaded = true
+                )
+            }.onStart {
+                emit(ChatTimelineState(chatId = id, windowLimit = _messageWindowLimit.value, loaded = false))
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatTimelineState())
 
     init {
         viewModelScope.launch {
@@ -47,12 +80,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         selectedChatEntity.value ?: _selectedChat.value?.let { core.dao.chat(it) }
 
     fun selectChat(id: Long?) {
+        if (id != _selectedChat.value) {
+            val isMatrixChat = if (id == null) true else {
+                val chat = chats.value.firstOrNull { it.id == id }
+                val acc = chat?.let { c -> accounts.value.firstOrNull { it.id == c.accountId } }
+                acc?.isMatrix ?: true
+            }
+            _messageWindowLimit.value = if (isMatrixChat) {
+                ChatTimelineState.INITIAL_MATRIX_WINDOW
+            } else {
+                ChatTimelineState.INITIAL_XMPP_WINDOW
+            }
+        }
         _selectedChat.value = id
         core.setActiveChat(id)
         if (id != null) viewModelScope.launch {
             core.dao.chat(id)?.let { core.markRead(it) }
         }
     }
+
+    fun expandMessageWindow(step: Int) {
+        _messageWindowLimit.update { (it + step.coerceAtLeast(1)).coerceAtMost(50_000) }
+    }
+
+    fun ensureMessageWindow(minLimit: Int) {
+        _messageWindowLimit.update { maxOf(it, minLimit).coerceAtMost(50_000) }
+    }
+
+    suspend fun searchChatMessages(chatId: Long, query: String): List<MessageEntity> =
+        withContext(Dispatchers.IO) { core.dao.search(chatId, query) }
+
+    suspend fun findMessageAndExpandWindow(chatId: Long, ref: String): MessageEntity? =
+        withContext(Dispatchers.IO) {
+            val msg = core.dao.findByRef(chatId, ref) ?: return@withContext null
+            val after = core.dao.countMessagesAfter(chatId, msg.timestamp, msg.id)
+            ensureMessageWindow(after + 40)
+            msg
+        }
 
     fun selectChatById(id: Long) = selectChat(id)
 
@@ -177,6 +241,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun addMatrixAccount(
+        userId: String,
+        homeserverUrl: String,
+        deviceId: String,
+        accessToken: String,
+        refreshToken: String = "",
+        expiresInMs: Long = 0L,
+        oidcTokenEndpoint: String = "",
+        oidcClientId: String = "",
+        onError: (String) -> Unit = {}
+    ) = viewModelScope.launch {
+        try {
+            val acc = core.addMatrixAccount(
+                userId,
+                homeserverUrl,
+                deviceId,
+                accessToken,
+                remember = true,
+                refreshToken = refreshToken,
+                expiresInMs = expiresInMs,
+                oidcTokenEndpoint = oidcTokenEndpoint,
+                oidcClientId = oidcClientId
+            )
+            core.connectAccount(acc, accessToken)
+        } catch (e: Exception) {
+            onError(e.message ?: "Could not add Matrix account")
+        }
+    }
+
+    fun reauthMatrixAccount(
+        accountId: Long,
+        accessToken: String,
+        refreshToken: String = "",
+        expiresInMs: Long = 0L,
+        deviceId: String = "",
+        homeserverUrl: String = "",
+        oidcTokenEndpoint: String = "",
+        oidcClientId: String = "",
+        onResult: (Result<Unit>) -> Unit = {}
+    ) = viewModelScope.launch {
+        val res = runCatching {
+            core.reauthMatrixAccount(
+                accountId = accountId,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                expiresInMs = expiresInMs,
+                deviceId = deviceId,
+                homeserverUrl = homeserverUrl,
+                oidcTokenEndpoint = oidcTokenEndpoint,
+                oidcClientId = oidcClientId
+            )
+        }.map { }
+        onResult(res)
+    }
+
+    fun loadOlder(chat: ChatEntity, limit: Int = 50, onLoaded: (Int) -> Unit = {}) = viewModelScope.launch {
+        val count = withContext(Dispatchers.IO) { core.loadOlder(chat, limit) }
+        onLoaded(count)
+    }
+
+    fun allMatrixRooms() = core.dao.allMatrixRooms()
+    fun allMatrixSpaceChildren() = core.dao.allMatrixSpaceChildren()
+    fun matrixRooms(accountId: Long) = core.dao.matrixRooms(accountId)
+    fun matrixSpaceChildren(accountId: Long) = core.dao.matrixSpaceChildren(accountId)
+    fun matrixDevices(accountId: Long, userId: String) = core.dao.matrixDevices(accountId, userId)
+    fun matrixReadReceipts(accountId: Long, roomId: String) = core.dao.matrixReadReceipts(accountId, roomId)
+    fun matrixPollVotes(accountId: Long, roomId: String) = core.dao.matrixPollVotesForRoom(accountId, roomId)
+    fun matrixSession(accountId: Long): org.ward.android.matrix.MatrixSession? =
+        core.session(accountId) as? org.ward.android.matrix.MatrixSession
+
     fun connect(acc: AccountEntity, password: String? = null) = viewModelScope.launch {
         core.connectAccount(acc, password ?: core.passwordOf(acc))
     }
@@ -185,12 +319,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addContact(accountId: Long, jid: String, name: String) {
         core.session(accountId)?.addContact(jid, name)
-        viewModelScope.launch { core.ensureChat(accountId, jid) }
+        val acc = accounts.value.firstOrNull { it.id == accountId }
+        if (acc?.isMatrix != true) {
+            viewModelScope.launch { core.ensureChat(accountId, jid) }
+        }
     }
     fun addContactAndOpen(accountId: Long, jid: String, name: String) = viewModelScope.launch {
-        core.ensureChat(accountId, jid)
         core.session(accountId)?.addContact(jid, name)
-        openChat(accountId, jid)
+        val chat = core.openChatWith(accountId, jid)
+        selectChat(chat.id)
     }
 
     fun setPresence(show: String, status: String = "") {
@@ -268,6 +405,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun resyncHistory(accountId: Long?, onResult: (String) -> Unit) = viewModelScope.launch {
         val result = withContext(Dispatchers.IO) {
             runCatching { core.resyncHistory(accountId) }.getOrElse { it.message ?: "History re-sync failed" }
+        }
+        onResult(result)
+    }
+
+    fun resyncChat(chat: ChatEntity, onResult: (String) -> Unit) = viewModelScope.launch {
+        val result = withContext(Dispatchers.IO) {
+            runCatching { core.resyncChat(chat) }.getOrElse { it.message ?: "Chat re-sync failed" }
         }
         onResult(result)
     }

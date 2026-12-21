@@ -162,10 +162,15 @@ class WardService : Service() {
 
     private fun notifyMessage(msg: MessageEntity, chat: ChatEntity, acc: AccountEntity) {
         if (chat.mutedUntil == -1L || chat.mutedUntil > System.currentTimeMillis()) return
-        if (chat.isGroup) {
-            when (core.settings.string("notify.groups", "mentions")) {
-                "none" -> return
-                "mentions" -> if (!msg.mentionsMe) return
+        when (chat.notify) {
+            "none" -> return
+            "mentions" -> if (!msg.mentionsMe) return
+            "all" -> {}
+            else -> if (chat.isGroup) {
+                when (core.settings.string("notify.groups", "mentions")) {
+                    "none" -> return
+                    "mentions" -> if (!msg.mentionsMe) return
+                }
             }
         }
         val quiet = inQuietHours()

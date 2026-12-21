@@ -20,7 +20,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.scaleIn
@@ -44,6 +46,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -55,6 +58,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Forward
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -105,7 +113,9 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -130,7 +140,7 @@ import kotlin.coroutines.resume
 @Composable
 fun ChatScreen(vm: AppViewModel) {
     val chat by vm.selectedChatEntity.collectAsState()
-    val messages by vm.messages.collectAsState()
+    val timeline by vm.timeline.collectAsState()
     val contacts by vm.contacts.collectAsState()
     val typing by vm.typing.collectAsState()
     val accounts by vm.accounts.collectAsState()
@@ -140,15 +150,17 @@ fun ChatScreen(vm: AppViewModel) {
     val c = chat ?: return
     val account = accounts.firstOrNull { it.id == c.accountId }
     val contact = contacts.firstOrNull { it.accountId == c.accountId && it.jid == c.jid }
-    val listState = rememberLazyListState()
+    val listState = remember(c.id) { LazyListState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val layoutDirection = LocalLayoutDirection.current
-    val maxSwipe = with(LocalDensity.current) { configuration.screenWidthDp.dp.toPx() }
+    val density = LocalDensity.current
+    val maxSwipe = with(density) { configuration.screenWidthDp.dp.toPx() }
     var swipeOffset by remember { mutableFloatStateOf(0f) }
-    var composerHeightPx by remember(c.id) { mutableIntStateOf(0) }
-    val composerHeight = with(LocalDensity.current) { composerHeightPx.toDp() }
+    val defaultComposerPx = with(density) { 64.dp.roundToPx() }
+    var composerHeightPx by remember(c.id) { mutableIntStateOf(defaultComposerPx) }
+    val composerHeight = with(density) { composerHeightPx.toDp() }
     fun closeChatAnimated() {
         scope.launch {
             animate(swipeOffset, maxSwipe, animationSpec = tween(220)) { value, _ -> swipeOffset = value }
@@ -167,6 +179,7 @@ fun ChatScreen(vm: AppViewModel) {
     var editing by remember { mutableStateOf<MessageEntity?>(null) }
     var devices by remember { mutableStateOf(false) }
     var passwordOpen by remember { mutableStateOf(false) }
+    var matrixReauthOpen by remember { mutableStateOf(false) }
     var text by remember(c.id) { mutableStateOf(c.draft) }
     // Picked files wait here until the send button, like the attachment tray in Google Messages.
     var pending by remember(c.id) { mutableStateOf<List<PendingAttachment>>(emptyList()) }
@@ -185,6 +198,36 @@ fun ChatScreen(vm: AppViewModel) {
     var contactPicker by remember { mutableStateOf(false) }
     var scheduleDialog by remember { mutableStateOf(false) }
     var renameDialog by remember { mutableStateOf(false) }
+    var showPollComposer by remember { mutableStateOf(false) }
+    var activeThreadRoot by remember { mutableStateOf<MessageEntity?>(null) }
+    var showPinnedSheet by remember { mutableStateOf(false) }
+    var showPowerLevelsSheet by remember { mutableStateOf(false) }
+    var showLocationSheet by remember { mutableStateOf(false) }
+    var showStickerSheet by remember { mutableStateOf(false) }
+    var sourceDialogMsg by remember { mutableStateOf<MessageEntity?>(null) }
+    var reportDialogMsg by remember { mutableStateOf<MessageEntity?>(null) }
+    val matrixRoomsForAcc by vm.matrixRooms(c.accountId).collectAsState(emptyList())
+    val matrixRoom = remember(matrixRoomsForAcc, c.jid) { matrixRoomsForAcc.firstOrNull { it.roomId == c.jid } }
+    val matrixReadReceipts by vm.matrixReadReceipts(c.accountId, c.jid).collectAsState(emptyList())
+    val matrixPollVotes by vm.matrixPollVotes(c.accountId, c.jid).collectAsState(emptyList())
+    val matrixSession = if (account?.isMatrix == true) vm.matrixSession(c.accountId) else null
+    val memberProfilesVer by (matrixSession?.memberProfilesVersion
+        ?: remember { MutableStateFlow(0L) }).collectAsState()
+    val seenReadersByEvent: Map<String, Set<String>> = remember(matrixReadReceipts) {
+        if (matrixReadReceipts.isEmpty()) emptyMap()
+        else {
+            val map = HashMap<String, MutableSet<String>>()
+            for (r in matrixReadReceipts) {
+                if (r.eventId.isNotBlank() && r.userId.isNotBlank()) {
+                    map.getOrPut(r.eventId) { HashSet() }.add(r.userId)
+                }
+            }
+            map
+        }
+    }
+    val pollVotesByEvent: Map<String, List<MatrixPollVoteEntity>> = remember(matrixPollVotes) {
+        if (matrixPollVotes.isEmpty()) emptyMap() else matrixPollVotes.groupBy { it.pollEventId }
+    }
     var editingScheduled by remember { mutableStateOf<ScheduledMessage?>(null) }
     val schedVersion by ScheduledSendStore.version.collectAsState()
     val scheduled = remember(c.id, schedVersion) { ScheduledSendStore.forChat(context, c.id) }
@@ -420,7 +463,7 @@ fun ChatScreen(vm: AppViewModel) {
         val micOk = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val camOk = !pendingVideoCall || androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (micOk && camOk) {
-            vm.core.session(c.accountId)?.call?.start(c, pendingVideoCall)
+            vm.core.session(c.accountId)?.startCall(c, pendingVideoCall)
         } else {
             android.widget.Toast.makeText(context, "Microphone/camera permission required for calls", android.widget.Toast.LENGTH_SHORT).show()
         }
@@ -430,33 +473,232 @@ fun ChatScreen(vm: AppViewModel) {
         val needed = if (video) arrayOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.CAMERA)
             else arrayOf(android.Manifest.permission.RECORD_AUDIO)
         val missing = needed.filter { androidx.core.content.ContextCompat.checkSelfPermission(context, it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) vm.core.session(c.accountId)?.call?.start(c, video)
+        if (missing.isEmpty()) vm.core.session(c.accountId)?.startCall(c, video)
         else callPermission.launch(missing.toTypedArray())
     }
     BackHandler {
         if (searchMode) searchMode = false else if (selectedMessage != null) selectedMessage = null else closeChatAnimated()
     }
+    val isMatrix = account?.isMatrix == true
+    var matrixPeerId by remember(c.id) { mutableStateOf(matrixSession?.peerUserIdForRoom(c.jid)) }
+    val isMatrixDirect = isMatrix && (
+        c.type == "chat" ||
+            matrixRoom?.isDirect == true ||
+            !matrixPeerId.isNullOrBlank() ||
+            (c.memberCount in 1..2 && c.subject.isBlank() && matrixRoom?.canonicalAlias.isNullOrBlank() && matrixRoom?.joinRule != "public")
+        )
+    val matrixPeerContact = remember(contacts, c.accountId, matrixPeerId) {
+        matrixPeerId?.let { pid -> contacts.firstOrNull { it.accountId == c.accountId && it.jid == pid } }
+    }
+    var loadingOlder by remember(c.id) { mutableStateOf(false) }
+    var historyExhausted by remember(c.id) { mutableStateOf(false) }
+    var lastBackfillRetryMs by remember(c.id) { mutableLongStateOf(0L) }
+    var suppressAutoLoadUntilMs by remember(c.id) { mutableLongStateOf(0L) }
+    var highlightedMessageId by remember(c.id) { mutableStateOf<Long?>(null) }
+    var highlightSeq by remember(c.id) { mutableIntStateOf(0) }
+    var lastBottomId by remember(c.id) { mutableStateOf<Long?>(null) }
+    var lastBottomTs by remember(c.id) { mutableLongStateOf(0L) }
+    var didInitialBackfillCheck by remember(c.id) { mutableStateOf(false) }
+    var searchMatches by remember(c.id) { mutableStateOf<List<MessageEntity>>(emptyList()) }
+    LaunchedEffect(c.id, search) {
+        if (search.isBlank()) {
+            searchMatches = emptyList()
+        } else {
+            delay(180)
+            searchMatches = vm.searchChatMessages(c.id, search).distinctBy { it.id }
+        }
+    }
+    val isTimelineReady = timeline.chatId == c.id && timeline.loaded
+    val baseReversed = if (isTimelineReady) timeline.reversedMessages else emptyList()
+    val reversedMessages = if (search.isNotBlank()) searchMatches else baseReversed
+    val messagesByRef = remember(reversedMessages) {
+        HashMap<String, MessageEntity>(reversedMessages.size * 2).apply {
+            for (msg in reversedMessages) {
+                msg.stanzaId?.takeIf { it.isNotBlank() }?.let { put(it, msg) }
+                if (msg.originId.isNotBlank()) putIfAbsent(msg.originId, msg)
+                if (msg.msgId.isNotBlank()) putIfAbsent(msg.msgId, msg)
+                putIfAbsent(msg.id.toString(), msg)
+            }
+        }
+    }
+    val showTopLoader = isMatrix && search.isBlank() && loadingOlder
+    val reversedScheduled = remember(scheduled) { scheduled.asReversed().distinctBy { it.id } }
+    val latestTimeline by rememberUpdatedState(timeline)
+    val latestIsTimelineReady by rememberUpdatedState(isTimelineReady)
+    val latestReversedMessages by rememberUpdatedState(reversedMessages)
+    val latestReversedScheduled by rememberUpdatedState(reversedScheduled)
+    val latestSearch by rememberUpdatedState(search)
+    fun triggerLoadOlder() {
+        if (!latestIsTimelineReady || loadingOlder || latestSearch.isNotBlank()) return
+        val tl = latestTimeline
+        if (tl.totalCount > tl.reversedMessages.size) {
+            val step = if (isMatrix) {
+                AppViewModel.ChatTimelineState.MATRIX_WINDOW_STEP
+            } else {
+                AppViewModel.ChatTimelineState.XMPP_WINDOW_STEP
+            }
+            vm.expandMessageWindow(step)
+            return
+        }
+        if (!isMatrix || historyExhausted) return
+        loadingOlder = true
+        vm.loadOlder(c, 60) { count ->
+            when {
+                count == -1 -> historyExhausted = true
+                count > 0 -> vm.expandMessageWindow(count.coerceAtLeast(AppViewModel.ChatTimelineState.MATRIX_WINDOW_STEP))
+                else -> lastBackfillRetryMs = SystemClock.elapsedRealtime()
+            }
+            loadingOlder = false
+        }
+    }
+    val latestTriggerLoadOlder by rememberUpdatedState(::triggerLoadOlder)
+    LaunchedEffect(highlightedMessageId, highlightSeq) {
+        val hid = highlightedMessageId ?: return@LaunchedEffect
+        delay(3000L)
+        if (highlightedMessageId == hid) {
+            highlightedMessageId = null
+        }
+    }
+    fun jumpToMessageRef(rawRef: String) {
+        val ref = rawRef.trim()
+        if (ref.isBlank()) return
+        scope.launch {
+            var target = messagesByRef[ref]
+                ?: vm.findMessageAndExpandWindow(c.id, ref)
+            if (target == null && isMatrix && matrixSession != null && !historyExhausted) {
+                repeat(3) {
+                    if (target != null || historyExhausted) return@repeat
+                    suppressAutoLoadUntilMs = SystemClock.elapsedRealtime() + 2000L
+                    val added = matrixSession.loadOlder(c, 60)
+                    if (added <= 0) {
+                        if (added == -1) historyExhausted = true
+                        return@repeat
+                    }
+                    delay(90)
+                    target = vm.findMessageAndExpandWindow(c.id, ref)
+                }
+            }
+            val resolved = target ?: run {
+                android.widget.Toast.makeText(
+                    context,
+                    "Original message is not in loaded history",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                return@launch
+            }
+            suppressAutoLoadUntilMs = SystemClock.elapsedRealtime() + 1600L
+            if (latestSearch.isNotBlank() && latestReversedMessages.none { it.id == resolved.id }) {
+                search = ""
+            }
+            highlightedMessageId = resolved.id
+            highlightSeq++
+            // Wait up to a few frames for the expanded SQL window to emit and lay out.
+            var revIdx = latestReversedMessages.indexOfFirst { it.id == resolved.id }
+            repeat(6) {
+                if (revIdx >= 0) return@repeat
+                withFrameNanos { }
+                revIdx = latestReversedMessages.indexOfFirst { it.id == resolved.id }
+            }
+            if (revIdx >= 0) {
+                val itemIdx = 1 + latestReversedScheduled.size + revIdx
+                val scrollTarget = if (revIdx <= 1) 0 else (itemIdx - 2).coerceAtLeast(0)
+                if (abs(listState.firstVisibleItemIndex - scrollTarget) > 35) {
+                    val preIdx = if (listState.firstVisibleItemIndex > scrollTarget) {
+                        (scrollTarget + 6).coerceAtMost(1 + latestReversedScheduled.size + latestReversedMessages.size)
+                    } else {
+                        (scrollTarget - 6).coerceAtLeast(0)
+                    }
+                    listState.scrollToItem(preIdx)
+                }
+                listState.animateScrollToItem(scrollTarget)
+            }
+        }
+    }
     LaunchedEffect(c.id) {
         swipeOffset = 0f
         vm.selectChat(c.id)
         vm.core.refreshPeerCapabilities(c)
-        if (c.isGroup && !c.joined) vm.core.session(c.accountId)?.joinRoom(c)
+        if (c.isGroup && !c.joined && !c.isRequest) vm.core.session(c.accountId)?.joinRoom(c)
         if (vm.settings.bool("pgp.enabled")) {
-            vm.core.session(c.accountId)?.ensurePgp()
-            vm.core.session(c.accountId)?.refreshPgp(c.jid)
+            vm.core.xmppSession(c.accountId)?.ensurePgp()
+            vm.core.xmppSession(c.accountId)?.refreshPgp(c.jid)
         }
-        delay(100)
-        // The last LazyColumn item is the transparent spacer under the floating composer.
-        if (messages.isNotEmpty()) listState.scrollToItem(messages.size)
         vm.markRead()
     }
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            val nearBottom = lastVisible >= messages.size - 4
-            val newest = messages.last()
-            if ((nearBottom || newest.direction == 1) && search.isBlank()) {
-                listState.animateScrollToItem(messages.size)
+    LaunchedEffect(c.id, isTimelineReady) {
+        if (!isTimelineReady || didInitialBackfillCheck) return@LaunchedEffect
+        didInitialBackfillCheck = true
+        val newest = reversedMessages.firstOrNull()
+        lastBottomId = newest?.id
+        lastBottomTs = newest?.timestamp ?: 0L
+        vm.markRead()
+        if (isMatrix && timeline.totalCount < 30 && !loadingOlder && !historyExhausted) {
+            latestTriggerLoadOlder()
+        }
+    }
+    val accountOnline = states[c.accountId]?.state == "online"
+    LaunchedEffect(c.id, isMatrix, c.joined, accountOnline) {
+        if (isMatrix && matrixSession != null && c.joined && (accountOnline || matrixSession.nativeHandle != 0L)) {
+            val info = matrixSession.getRoomMembersInfo(c.jid, c.id)
+            if (info != null && info.get("error")?.asString.isNullOrBlank()) {
+                val peer = info.get("direct_peer")?.asString?.takeIf { it.startsWith("@") }
+                val direct = (info.get("is_direct")?.asBoolean == true) || c.type == "chat"
+                val resolvedName = info.get("name")?.asString?.takeIf { it.isNotBlank() && !it.startsWith("!") }
+                val resolvedAvatar = info.get("avatar_url")?.asString?.takeIf { it.isNotBlank() }
+                if (peer != null) matrixPeerId = peer
+                val currentChat = vm.core.dao.chat(c.id) ?: c
+                val nextType = if (direct) "chat" else currentChat.type
+                val nextName = if (currentChat.name.isBlank() || currentChat.name.startsWith("!")) {
+                    resolvedName ?: currentChat.name
+                } else currentChat.name
+                val nextAvatar = currentChat.avatar.ifBlank { resolvedAvatar.orEmpty() }
+                if (nextType != currentChat.type || nextName != currentChat.name || nextAvatar != currentChat.avatar) {
+                    vm.core.dao.updateChatMetadata(currentChat.id, nextType, nextName, nextAvatar, currentChat.memberCount)
+                }
+            }
+        }
+    }
+    LaunchedEffect(c.id) {
+        snapshotFlow {
+            val tl = latestTimeline
+            val hasMoreLocal = tl.totalCount > tl.reversedMessages.size
+            val canLoadMore = hasMoreLocal || (isMatrix && !historyExhausted)
+            val totalBeforeLoader = 1 + latestReversedScheduled.size + latestReversedMessages.size
+            val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val shouldLoad = latestIsTimelineReady &&
+                latestSearch.isBlank() &&
+                !loadingOlder &&
+                canLoadMore &&
+                latestReversedMessages.isNotEmpty() &&
+                lastVisibleIdx >= (totalBeforeLoader - 15).coerceAtLeast(1)
+            shouldLoad to lastVisibleIdx
+        }
+            .distinctUntilChanged()
+            .collect { (shouldLoad, _) ->
+                if (shouldLoad) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now < suppressAutoLoadUntilMs) return@collect
+                    val tl = latestTimeline
+                    val hasMoreLocal = tl.totalCount > tl.reversedMessages.size
+                    if (hasMoreLocal || now - lastBackfillRetryMs >= 2000L) {
+                        latestTriggerLoadOlder()
+                    }
+                }
+            }
+    }
+    LaunchedEffect(c.id, isTimelineReady, reversedMessages.firstOrNull()?.id) {
+        if (!isTimelineReady) return@LaunchedEffect
+        val newest = reversedMessages.firstOrNull() ?: return@LaunchedEffect
+        val wasUninitialized = lastBottomId == null
+        val isNewTail = newest.id != lastBottomId && newest.timestamp >= lastBottomTs
+        lastBottomId = newest.id
+        if (newest.timestamp > lastBottomTs) lastBottomTs = newest.timestamp
+        if (wasUninitialized && search.isBlank()) {
+            vm.markRead()
+        } else if (isNewTail && search.isBlank()) {
+            val nearBottom = listState.firstVisibleItemIndex <= 4
+            if (nearBottom || newest.direction == 1) {
+                listState.animateScrollToItem(0)
             }
             vm.markRead()
         }
@@ -500,21 +742,20 @@ fun ChatScreen(vm: AppViewModel) {
             }
         }
     }
-    val filtered = remember(messages, search) {
-        if (search.isBlank()) messages else messages.filter { it.body.contains(search, true) }
-    }
     // Keep the newest message above the floating composer when its height changes (keyboard,
     // voice recorder, attachment menu).
     LaunchedEffect(composerHeightPx) {
-        if (messages.isNotEmpty() && search.isBlank()) listState.scrollToItem(messages.size)
+        if (reversedMessages.isNotEmpty() && search.isBlank() && listState.firstVisibleItemIndex <= 4) {
+            listState.scrollToItem(0)
+        }
     }
-    // When the keyboard opens, the composer moves up but the list keeps its scroll position.
-    // Scroll to the spacer again so the newest message stays above the keyboard/composer.
+    // When the keyboard opens near the bottom of the conversation, keep index 0 anchored above
+    // the composer without yanking the user away if they scrolled deep into older history.
     val imeVisible = WindowInsets.isImeVisible
     LaunchedEffect(imeVisible) {
-        if (imeVisible && messages.isNotEmpty() && search.isBlank()) {
-            delay(250)
-            listState.animateScrollToItem(messages.size)
+        if (imeVisible && !searchMode && reversedMessages.isNotEmpty() && search.isBlank() && listState.firstVisibleItemIndex <= 6) {
+            delay(180)
+            listState.animateScrollToItem(0)
         }
     }
     Scaffold(
@@ -531,18 +772,30 @@ fun ChatScreen(vm: AppViewModel) {
                     scrolledContainerColor = MaterialTheme.colorScheme.background),
                 navigationIcon = { WardBackButton { closeChatAnimated() } },
                 title = {
+                    val effectiveContact = contact ?: matrixPeerContact
+                    val isGroupHeader = c.isGroup && !isMatrixDirect
+                    val peerHeaderPhoto = remember(matrixPeerId, memberProfilesVer) {
+                        matrixPeerId?.let { matrixSession?.memberAvatar(it) }.orEmpty()
+                    }
+                    val headerPhoto = if (isGroupHeader) {
+                        c.avatar
+                    } else {
+                        effectiveContact?.avatar?.ifBlank { peerHeaderPhoto.ifBlank { c.avatar } }
+                            ?: peerHeaderPhoto.ifBlank { c.avatar }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { details = true }) {
-                        Avatar(c.displayName, 34, photo = if (c.isGroup) c.avatar else contact?.avatar ?: c.avatar,
-                            show = if (c.isGroup) null else contact?.presence)
+                        Avatar(c.displayName, 34, photo = headerPhoto,
+                            show = if (isGroupHeader || isMatrix) null else effectiveContact?.presence)
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(c.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp)
                             val sub = when {
                                 typing[c.id] != null -> "${typing[c.id]} is typing…"
-                                c.isGroup && !c.joined -> c.joinError.ifBlank { "Not joined" }
-                                c.isGroup && c.subject.isNotBlank() -> c.subject.lineSequence().first()
-                                c.isGroup -> "${c.memberCount} members"
-                                contact != null -> presenceText(contact)
+                                isGroupHeader && !c.joined -> c.joinError.ifBlank { "Not joined" }
+                                isGroupHeader && c.subject.isNotBlank() -> c.subject.lineSequence().first()
+                                isGroupHeader -> "${c.memberCount} members"
+                                isMatrixDirect -> matrixPeerId ?: c.jid
+                                effectiveContact != null -> presenceText(effectiveContact)
                                 else -> c.jid
                             }
                             Text(sub, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -551,7 +804,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 },
                 actions = {
-                    if (c.type == "chat" && vm.settings.bool("calls.enabled")) {
+                    if ((c.type == "chat" || isMatrixDirect) && vm.settings.bool("calls.enabled")) {
                         IconButton(onClick = { startCall(false) }) {
                             Icon(Icons.Filled.Call, "Audio call")
                         }
@@ -559,13 +812,38 @@ fun ChatScreen(vm: AppViewModel) {
                             Icon(Icons.Filled.Videocam, "Video call")
                         }
                     }
-                    Icon(Icons.Filled.Lock, encryptionLabel(c, vm.core.effectiveEncryption(c)), tint = MaterialTheme.colorScheme.primary)
-                    if (c.isGroup) IconButton(onClick = { members = true }) { Icon(Icons.Filled.People, "Members") }
+                    val effEnc = vm.core.effectiveEncryption(c, account)
+                    val lockTint = when {
+                        isMatrix && effEnc == "matrix_e2ee" -> Color(0xFF3584E4)
+                        isMatrix -> Color(0xFFE01B24)
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    Icon(Icons.Filled.Lock, encryptionLabel(c, effEnc), tint = lockTint)
+                    if (c.isGroup && !isMatrixDirect) IconButton(onClick = { members = true }) { Icon(Icons.Filled.People, "Members") }
                     IconButton(onClick = { searchMode = !searchMode }) { Icon(Icons.Filled.Search, "Search") }
                     Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Details") }, leadingIcon = { Icon(Icons.Filled.Info, null) }, onClick = { menu = false; details = true })
+                            DropdownMenuItem(
+                                text = { Text("Re-sync history") },
+                                leadingIcon = { Icon(Icons.Filled.Refresh, null) },
+                                onClick = {
+                                    menu = false
+                                    android.widget.Toast.makeText(context, "Re-syncing chat history…", android.widget.Toast.LENGTH_SHORT).show()
+                                    vm.resyncChat(c) { summary ->
+                                        android.widget.Toast.makeText(context, summary, android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            )
+                            if (isMatrix && !isMatrixDirect && vm.settings.bool("calls.enabled")) {
+                                DropdownMenuItem(text = { Text("Group Call (MatrixRTC)") }, leadingIcon = { Icon(Icons.Filled.Call, null) },
+                                    onClick = { menu = false; startCall(false) })
+                            }
+                            if (isMatrix) {
+                                DropdownMenuItem(text = { Text("Members") }, leadingIcon = { Icon(Icons.Filled.People, null) },
+                                    onClick = { menu = false; members = true })
+                            }
                             DropdownMenuItem(text = { Text("Rename") }, leadingIcon = { Icon(Icons.Filled.Edit, null) }, onClick = { menu = false; renameDialog = true })
                             DropdownMenuItem(text = { Text(if (c.pinned) "Unpin" else "Pin") }, leadingIcon = { Icon(Icons.Filled.PushPin, null) },
                                 onClick = { menu = false; vm.setPinned(c, !c.pinned) })
@@ -574,10 +852,45 @@ fun ChatScreen(vm: AppViewModel) {
                             DropdownMenuItem(text = { Text(if (c.mutedUntil == -1L || c.mutedUntil > System.currentTimeMillis()) "Unmute" else "Mute") },
                                 leadingIcon = { Icon(Icons.Filled.NotificationsOff, null) },
                                 onClick = { menu = false; vm.setMuted(c, if (c.mutedUntil == -1L) 0 else -1) })
+                            if (account?.isMatrix == true) {
+                                DropdownMenuItem(text = { Text("Create Poll") }, leadingIcon = { Icon(Icons.Filled.Poll, null) },
+                                    onClick = { menu = false; showPollComposer = true })
+                                DropdownMenuItem(text = { Text("Pinned Messages") }, leadingIcon = { Icon(Icons.Filled.PushPin, null) },
+                                    onClick = { menu = false; showPinnedSheet = true })
+                                DropdownMenuItem(text = { Text("Share Location") }, leadingIcon = { Icon(Icons.Filled.LocationOn, null) },
+                                    onClick = { menu = false; showLocationSheet = true })
+                                DropdownMenuItem(text = { Text("Stickers & Emotes") }, leadingIcon = { Icon(Icons.Filled.EmojiEmotions, null) },
+                                    onClick = { menu = false; showStickerSheet = true })
+                                DropdownMenuItem(text = { Text("Mark as Unread") }, leadingIcon = { Icon(Icons.Filled.MarkChatUnread, null) },
+                                    onClick = {
+                                        menu = false
+                                        scope.launch { matrixSession?.setMarkedUnread(c.jid, true) }
+                                    })
+                            }
+                            DropdownMenuItem(text = { Text("Export Chat") }, leadingIcon = { Icon(Icons.Filled.Download, null) },
+                                onClick = {
+                                    menu = false
+                                    scope.launch {
+                                        val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
+                                        val outFile = File(exportDir, "chat-${c.id}-${System.currentTimeMillis()}.md")
+                                        val allHistory = withContext(Dispatchers.IO) {
+                                            vm.core.dao.messagesNow(c.id, 10_000).asReversed()
+                                        }
+                                        val md = buildString {
+                                            appendLine("# ${c.displayName} (${c.jid})")
+                                            appendLine()
+                                            allHistory.forEach { m ->
+                                                appendLine("- **${m.senderName.ifBlank { m.sender }}** (${TimeUtil.clock(m.timestamp)}): ${m.body}")
+                                            }
+                                        }
+                                        withContext(Dispatchers.IO) { outFile.writeText(md) }
+                                        android.widget.Toast.makeText(context, "Exported to ${outFile.name}", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                })
                             DropdownMenuItem(text = { Text("Clear history…") }, leadingIcon = { Icon(Icons.Filled.DeleteSweep, null) },
                                 onClick = { menu = false; vm.clearHistory(c) })
-                            DropdownMenuItem(text = { Text(if (c.isGroup) "Leave group" else "Close chat") }, leadingIcon = { Icon(Icons.Filled.Logout, null) },
-                                onClick = { menu = false; if (c.isGroup) vm.leaveGroup(c) else vm.closeChat(c) })
+                            DropdownMenuItem(text = { Text(if (c.isGroup && !isMatrixDirect) "Leave group" else "Close chat") }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, null) },
+                                onClick = { menu = false; if (c.isGroup && !isMatrixDirect) vm.leaveGroup(c) else vm.closeChat(c) })
                         }
                     }
                 }
@@ -590,13 +903,15 @@ fun ChatScreen(vm: AppViewModel) {
             }
         },
         bottomBar = {
-            val encButtonHex = when (vm.core.effectiveEncryption(c)) {
-                "pq", "pqxdh", "spqr" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
+            val composerEffEnc = vm.core.effectiveEncryption(c, account)
+            val encButtonHex = when (composerEffEnc) {
+                "pq", "pqxdh", "spqr", "matrix_e2ee" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
                 "omemo", "omemo2", "omemo-legacy", "pgp" -> vm.settings.string("appearance.bubble_color_omemo", "#3A944A")
                 else -> vm.settings.string("appearance.bubble_color_plain", "#E01B24")
             }
             Composer(chat = c, text = text, onText = { text = it },
                 encryptionColor = parseColor(encButtonHex),
+                isEncrypted = composerEffEnc != "off",
                 replyTo = replyTo, editing = editing,
                 onCancelReply = { replyTo = null; editing = null; text = c.draft },
                 onSend = {
@@ -646,15 +961,20 @@ fun ChatScreen(vm: AppViewModel) {
             top = pad.calculateTopPadding(),
             end = pad.calculateEndPadding(layoutDirection))) {
             if (account != null && states[account.id]?.state != "online") {
-                Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+                val accState = states[account.id]
+                val needsMatrixReauth = account.isMatrix && accState?.state == "auth_error"
+                Surface(color = if (needsMatrixReauth) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer) {
                     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.WifiOff, null, Modifier.size(18.dp))
+                        Icon(if (needsMatrixReauth) Icons.Filled.Lock else Icons.Filled.WifiOff, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(states[account.id]?.error?.ifBlank { "You are offline. Messages you write are sent when you are back online." }
+                        Text(accState?.error?.ifBlank { "You are offline. Messages you write are sent when you are back online." }
                             ?: "You are offline. Messages you write are sent when you are back online.",
                             style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        if (states[account.id]?.state == "error" || states[account.id]?.state == "offline")
+                        if (needsMatrixReauth) {
+                            TextButton(onClick = { matrixReauthOpen = true }) { Text("Sign in again") }
+                        } else if (accState?.state == "error" || accState?.state == "offline") {
                             TextButton(onClick = { vm.connect(account) }) { Text("Connect") }
+                        }
                     }
                 }
             }
@@ -663,10 +983,23 @@ fun ChatScreen(vm: AppViewModel) {
                     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Person, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("${c.displayName} is not in your contacts. Messages from strangers can be spam.",
-                            style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        Text(
+                            if (isMatrix) "You have been invited to ${c.displayName}."
+                            else "${c.displayName} is not in your contacts. Messages from strangers can be spam.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
                         TextButton(onClick = { vm.core.scope.launch { vm.core.acceptRequest(c.accountId, c.jid) } }) { Text("Accept") }
-                        TextButton(onClick = { vm.block(c.accountId, c.jid, true) }) { Text("Block") }
+                        if (isMatrix) {
+                            TextButton(onClick = {
+                                vm.core.scope.launch {
+                                    vm.core.declineRequest(c.accountId, c.jid, block = false)
+                                }
+                                vm.selectChat(null)
+                            }) { Text("Decline") }
+                        } else {
+                            TextButton(onClick = { vm.block(c.accountId, c.jid, true) }) { Text("Block") }
+                        }
                     }
                 }
             }
@@ -688,6 +1021,54 @@ fun ChatScreen(vm: AppViewModel) {
                         Text(c.joinError.ifBlank { "You are not in this group right now" }, Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { vm.core.session(c.accountId)?.joinRoom(c) }) { Text("Join") }
+                    }
+                }
+            }
+            val matrixSess = vm.core.matrixSession(c.accountId)
+            val ongoingRtc by (matrixSess?.ongoingRtcRooms?.collectAsState()
+                ?: remember { mutableStateOf(emptySet()) })
+            if (account?.isMatrix == true && c.jid in ongoingRtc) {
+                Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Call, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Ongoing MatrixRTC call in room", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { matrixSess?.startCall(c, false) }) { Text("Join") }
+                    }
+                }
+            }
+            if (account?.isMatrix == true && c.encryption == "matrix_e2ee") {
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Lock, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("End-to-end encrypted (Megolm)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if (account?.isMatrix == true && matrixRoom?.tombstoneRoomId?.isNotBlank() == true) {
+                Surface(color = MaterialTheme.colorScheme.tertiaryContainer) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.Upgrade, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            matrixRoom.tombstoneBody.ifBlank { "This room has been upgraded to a newer room." },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            val nextRoom = matrixRoom.tombstoneRoomId
+                            scope.launch {
+                                val joinedId = matrixSession?.joinRoomOrAlias(nextRoom)?.getOrNull() ?: nextRoom
+                                vm.openChat(c.accountId, joinedId, "groupchat")
+                            }
+                        }) {
+                            Text("Go to New Room")
+                        }
                     }
                 }
             }
@@ -734,27 +1115,89 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                     }
             ) {
-                if (filtered.isEmpty() && scheduled.isEmpty()) {
+                if (reversedMessages.isEmpty() && scheduled.isEmpty()) {
                     EmptyState(Icons.Outlined.ChatBubbleOutline, "No messages yet", "Say hello!")
                 } else {
-                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
-                        itemsIndexed(filtered, key = { _, m -> m.id }) { index, m ->
-                            val prev = if (index > 0) filtered[index - 1] else null
-                            if (prev == null || TimeUtil.day(prev.timestamp) != TimeUtil.day(m.timestamp)) {
-                                Text(TimeUtil.day(m.timestamp), modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                            }
-                            MessageItemRow(vm, c, m, prev, contact, modifier = Modifier,
-                                onLongPress = { selectedMessage = m },
-                                onReply = { replyTo = m; editing = null }, onReact = { vm.react(m, it) })
-                        }
-                        items(scheduled, key = { "sched-${it.id}" }) { sm ->
-                            ScheduledMessageBubble(sm, onClick = { editingScheduled = sm })
-                        }
-                        item(key = "composer-space") {
+                    key(c.id) {
+                    LazyColumn(
+                        state = listState,
+                        reverseLayout = true,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
+                        item(key = "composer-space", contentType = "spacer") {
                             Spacer(Modifier.height(composerHeight + 22.dp))
                         }
+                        items(reversedScheduled, key = { "sched-${it.id}" }, contentType = { "scheduled" }) { sm ->
+                            ScheduledMessageBubble(sm, onClick = { editingScheduled = sm })
+                        }
+                        itemsIndexed(
+                            items = reversedMessages,
+                            key = { _, m -> m.id },
+                            contentType = { _, m -> m.kind }
+                        ) { revIndex, m ->
+                            val prev = reversedMessages.getOrNull(revIndex + 1)
+                            val showDayHeader = prev == null || !TimeUtil.sameDay(prev.timestamp, m.timestamp)
+                            val quotedFallback = if (
+                                m.replyTo.isNotBlank() &&
+                                (m.replyAuthor.isBlank() || m.replyAuthor.startsWith("@") || m.replyPreview.isBlank())
+                            ) {
+                                messagesByRef[m.replyTo]
+                            } else null
+                            val evId = m.stanzaId ?: m.originId
+                            val seenCount = if (isMatrix && evId.isNotBlank()) {
+                                seenReadersByEvent[evId]?.count { it != m.sender } ?: 0
+                            } else 0
+                            Column(Modifier.fillMaxWidth()) {
+                                if (showDayHeader) {
+                                    Text(
+                                        TimeUtil.day(m.timestamp),
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
+                                MessageItemRow(
+                                    vm = vm,
+                                    chat = c,
+                                    m = m,
+                                    prev = prev,
+                                    contact = contact ?: matrixPeerContact,
+                                    matrixSession = matrixSession,
+                                    memberProfilesVer = memberProfilesVer,
+                                    seenCount = seenCount,
+                                    pollVotes = if (m.kind == "poll" && evId.isNotBlank()) pollVotesByEvent[evId].orEmpty() else emptyList(),
+                                    modifier = Modifier,
+                                    isHighlighted = highlightedMessageId == m.id,
+                                    fallbackReplyAuthor = quotedFallback?.let { q ->
+                                        matrixSession?.memberDisplayName(q.senderJid)
+                                            ?: q.senderName.takeIf { it.isNotBlank() && !it.startsWith("@") }
+                                            ?: q.senderName
+                                    }.orEmpty(),
+                                    fallbackReplyPreview = quotedFallback?.body
+                                        ?.lineSequence()
+                                        ?.firstOrNull { !it.trimStart().startsWith(">") }
+                                        ?.trim()
+                                        .orEmpty(),
+                                    onJumpToReply = { ref -> jumpToMessageRef(ref) },
+                                    onLongPress = { selectedMessage = m },
+                                    onReply = { replyTo = m; editing = null },
+                                    onReact = { vm.react(m, it) }
+                                )
+                            }
+                        }
+                        if (showTopLoader) {
+                            item(key = "matrix-history-top", contentType = "loader") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                        }
+                    }
                     }
                 }
                 // Softly fade the conversation into the floating composer without drawing a
@@ -769,12 +1212,32 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
     if (selectedMessage != null) {
-        MessageActionsSheet(vm, c, selectedMessage!!, onDismiss = { selectedMessage = null },
+        val sel = selectedMessage!!
+        val selId = sel.stanzaId ?: sel.originId
+        val pinnedIds = remember(matrixRoom?.pinnedEventIdsJson) {
+            runCatching {
+                com.google.gson.Gson().fromJson(matrixRoom?.pinnedEventIdsJson ?: "[]", Array<String>::class.java).toList()
+            }.getOrDefault(emptyList())
+        }
+        val isPinned = selId.isNotBlank() && selId in pinnedIds
+        MessageActionsSheet(vm, c, sel, onDismiss = { selectedMessage = null },
             onReply = { replyTo = it; editing = null; selectedMessage = null },
             onEdit = { editing = it; text = it.body; selectedMessage = null },
             onCopy = { context.copyText(it.body); selectedMessage = null },
             onForward = { forwardMessage = it; selectedMessage = null },
-            onDetails = { selectedMessage = null; messageDetails = it })
+            onDetails = { selectedMessage = null; messageDetails = it },
+            isMatrix = account?.isMatrix == true,
+            isPinned = isPinned,
+            onReplyInThread = { activeThreadRoot = it; selectedMessage = null },
+            onTogglePin = { msgToPin ->
+                selectedMessage = null
+                if (selId.isNotBlank() && matrixSession != null) {
+                    val next = if (isPinned) pinnedIds - selId else pinnedIds + selId
+                    scope.launch { matrixSession.setPinnedEvents(c.jid, next) }
+                }
+            },
+            onViewSource = { selectedMessage = null; sourceDialogMsg = it },
+            onReport = { selectedMessage = null; reportDialogMsg = it })
     }
     if (forwardMessage != null) {
         ForwardMessageDialog(vm, forwardMessage!!, allChats, accounts,
@@ -782,9 +1245,176 @@ fun ChatScreen(vm: AppViewModel) {
     }
     if (messageDetails != null) MessageDetailsDialog(c, messageDetails!!, onDismiss = { messageDetails = null })
     if (details) ChatDetailsSheet(vm, c, contact, onDismiss = { details = false }, onMembers = { details = false; members = true },
-        onDevices = { details = false; devices = true })
-    if (members) MembersSheet(vm, c, onDismiss = { members = false })
-    if (devices) DevicesSheet(vm, c.accountId, c.jid, own = c.jid == accounts.firstOrNull { it.id == c.accountId }?.jid, onDismiss = { devices = false })
+        onDevices = { details = false; devices = true },
+        onPowerLevels = { details = false; showPowerLevelsSheet = true },
+        onPinned = { details = false; showPinnedSheet = true })
+    if (showPollComposer && matrixSession != null) {
+        MatrixPollComposerSheet(
+            onDismiss = { showPollComposer = false },
+            onCreatePoll = { q, ans, kind, maxSel ->
+                scope.launch { matrixSession.sendPollStart(c.jid, q, ans, kind, maxSel) }
+            }
+        )
+    }
+    if (activeThreadRoot != null && matrixSession != null) {
+        val root = activeThreadRoot!!
+        val rootId = root.stanzaId ?: root.originId
+        val threadMsgs by vm.core.dao.messagesInThread(c.id, rootId).collectAsState(emptyList())
+        MatrixThreadSheet(
+            rootMessage = root,
+            threadMessages = threadMsgs,
+            onSendReply = { body ->
+                scope.launch { matrixSession.sendThreadReply(c.jid, rootId, body) }
+            },
+            onDismiss = { activeThreadRoot = null }
+        )
+    }
+    if (showPinnedSheet && matrixSession != null) {
+        val pinnedIds = remember(matrixRoom?.pinnedEventIdsJson) {
+            runCatching {
+                com.google.gson.Gson().fromJson(matrixRoom?.pinnedEventIdsJson ?: "[]", Array<String>::class.java).toList()
+            }.getOrDefault(emptyList())
+        }
+        MatrixPinnedMessagesSheet(
+            pinnedMessages = reversedMessages.asReversed(),
+            pinnedIds = pinnedIds,
+            onUnpin = { evId -> scope.launch { matrixSession.setPinnedEvents(c.jid, pinnedIds - evId) } },
+            onJumpToMessage = { target ->
+                val ref = (target.stanzaId ?: target.originId).ifBlank { target.id.toString() }
+                jumpToMessageRef(ref)
+            },
+            onDismiss = { showPinnedSheet = false }
+        )
+    }
+    if (showPowerLevelsSheet && matrixSession != null && matrixRoom != null) {
+        var bannedList by remember { mutableStateOf<List<String>>(emptyList()) }
+        var knockList by remember { mutableStateOf<List<String>>(emptyList()) }
+        LaunchedEffect(matrixRoom.roomId) {
+            matrixSession.getBannedMembers(c.jid).onSuccess { l -> bannedList = l.mapNotNull { it.get("user_id")?.asString } }
+            matrixSession.getKnockingMembers(c.jid).onSuccess { l -> knockList = l.mapNotNull { it.get("user_id")?.asString } }
+        }
+        MatrixPowerLevelsSheet(
+            roomId = c.jid,
+            currentPowerLevelsJson = matrixRoom.powerLevelsJson,
+            currentJoinRule = matrixRoom.joinRule,
+            currentHistoryVisibility = matrixRoom.historyVisibility,
+            currentGuestAccess = matrixRoom.guestAccess,
+            currentAlias = matrixRoom.canonicalAlias,
+            onSavePowerLevels = { patch -> scope.launch { matrixSession.updatePowerLevels(c.jid, patch) } },
+            onSaveRoomSettings = { jr, hv, ga, alias, avatar ->
+                scope.launch {
+                    matrixSession.setJoinRules(c.jid, jr)
+                    matrixSession.setHistoryVisibility(c.jid, hv)
+                    matrixSession.setGuestAccess(c.jid, ga)
+                    if (alias.isNotBlank()) matrixSession.setCanonicalAndAltAliases(c.jid, alias, emptyList())
+                    if (avatar.isNotBlank()) matrixSession.setRoomAvatar(c.jid, avatar)
+                }
+            },
+            onSaveServerAcl = { allow, deny, ip -> scope.launch { matrixSession.setServerAcl(c.jid, allow, deny, ip) } },
+            bannedMembers = bannedList,
+            knockingMembers = knockList,
+            onAcceptKnock = { uid -> scope.launch { matrixSession.invite(c, uid) } },
+            onDismiss = { showPowerLevelsSheet = false }
+        )
+    }
+    if (showLocationSheet && matrixSession != null) {
+        MatrixLocationSheet(
+            onDismiss = { showLocationSheet = false },
+            onSendLocation = { lat, lon, desc ->
+                scope.launch {
+                    matrixSession.sendLocation(c.jid, desc.ifBlank { "Location: $lat, $lon" }, lat, lon, description = desc)
+                }
+            }
+        )
+    }
+    if (showStickerSheet && matrixSession != null) {
+        var emotes by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+        LaunchedEffect(c.jid) {
+            val userObj = matrixSession.getUserEmotes().getOrNull()?.getAsJsonObject("images")
+            val roomObj = matrixSession.getRoomEmotes(c.jid).getOrNull()?.getAsJsonObject("images")
+            val list = mutableListOf<Pair<String, String>>()
+            userObj?.entrySet()?.forEach { (k, v) ->
+                val url = v.asJsonObject.get("url")?.asString ?: return@forEach
+                list.add(k to url)
+            }
+            roomObj?.entrySet()?.forEach { (k, v) ->
+                val url = v.asJsonObject.get("url")?.asString ?: return@forEach
+                list.add(k to url)
+            }
+            emotes = list
+        }
+        AlertDialog(
+            onDismissRequest = { showStickerSheet = false },
+            title = { Text("Stickers & Custom Emotes") },
+            text = {
+                if (emotes.isEmpty()) {
+                    Text("No custom sticker/emote packs found on this account or room.")
+                } else {
+                    Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                        emotes.forEach { (name, mxc) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    scope.launch { matrixSession.sendSticker(c.jid, name, mxc) }
+                                    showStickerSheet = false
+                                }.padding(vertical = 6.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Avatar(name, 36, photo = mxc)
+                                Spacer(Modifier.width(10.dp))
+                                Text(name, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showStickerSheet = false }) { Text("Close") } }
+        )
+    }
+    sourceDialogMsg?.let { msg ->
+        MatrixEventSourceDialog(
+            eventId = msg.stanzaId ?: msg.originId,
+            rawJson = msg.rawJson,
+            onDismiss = { sourceDialogMsg = null }
+        )
+    }
+    reportDialogMsg?.let { msg ->
+        var reason by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { reportDialogMsg = null },
+            title = { Text("Report Message") },
+            text = {
+                OutlinedTextField(reason, { reason = it }, label = { Text("Reason (optional)") }, modifier = Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val evId = msg.stanzaId ?: msg.originId
+                    if (evId.isNotBlank()) scope.launch { matrixSession?.reportEvent(c.jid, evId, -100, reason.trim()) }
+                    reportDialogMsg = null
+                }) { Text("Report") }
+            },
+            dismissButton = { TextButton(onClick = { reportDialogMsg = null }) { Text("Cancel") } }
+        )
+    }
+    if (members) {
+        MembersSheet(
+            vm = vm,
+            chat = c,
+            onMention = { mentionText ->
+                text = if (text.isBlank() || text.endsWith(" ")) "$text$mentionText " else "$text $mentionText "
+            },
+            onDismiss = { members = false }
+        )
+    }
+    if (devices) {
+        val deviceTargetJid = if (isMatrix) (matrixPeerId ?: account?.jid ?: c.jid) else c.jid
+        DevicesSheet(
+            vm = vm,
+            accountId = c.accountId,
+            jid = deviceTargetJid,
+            own = deviceTargetJid == account?.jid,
+            onDismiss = { devices = false }
+        )
+    }
     if (composerEmoji) {
         EmojiPickerDialog(vm, title = "Insert emoji", onDismiss = { composerEmoji = false }) { emoji ->
             text += emoji
@@ -834,7 +1464,12 @@ fun ChatScreen(vm: AppViewModel) {
             onDismiss = { contactPicker = false },
             onPick = { contact ->
                 contactPicker = false
-                vm.send("Contact: ${contact.name}\nXMPP: xmpp:${contact.jid}", null)
+                val linkLine = if (contact.jid.startsWith("@")) {
+                    "Matrix: https://matrix.to/#/${contact.jid}"
+                } else {
+                    "XMPP: xmpp:${contact.jid}"
+                }
+                vm.send("Contact: ${contact.name}\n$linkLine", null)
             }
         )
     }
@@ -914,12 +1549,21 @@ fun ChatScreen(vm: AppViewModel) {
                 passwordOpen = false
                 account?.let { a ->
                     vm.connect(a, pw)
-                    org.ward.android.util.SecretStore.encryptOrNull(pw)?.let { stored ->
-                        vm.core.scope.launch { vm.core.updateAccount(a.copy(encryptedPassword = stored)) }
+                    if (!a.isMatrix) {
+                        org.ward.android.util.SecretStore.encryptOrNull(pw)?.let { stored ->
+                            vm.core.scope.launch { vm.core.updateAccount(a.copy(encryptedPassword = stored)) }
+                        }
                     }
                 }
             }) { Text("Connect") } },
             dismissButton = { TextButton(onClick = { passwordOpen = false }) { Text("Cancel") } })
+    }
+    if (matrixReauthOpen && account != null && account.isMatrix) {
+        MatrixReauthDialog(
+            account = account,
+            vm = vm,
+            onDismiss = { matrixReauthOpen = false }
+        )
     }
 }
 
@@ -937,20 +1581,39 @@ fun presenceText(c: ContactEntity): String = when (c.presence) {
 }
 
 fun encryptionLabel(c: ChatEntity, effective: String = c.encryption): String = when {
-    c.encryption == "off" || effective == "off" -> "Not encrypted"
+    c.encryption == "off" || c.encryption == "plain" || effective == "off" || effective == "plain" -> "Not encrypted"
+    c.encryption == "matrix_e2ee" || effective == "matrix_e2ee" -> "Encrypted with Matrix E2EE"
     c.encryption == "pgp" || effective == "pgp" -> "Encrypted with OpenPGP"
     c.encryption == "omemo2" -> "Encrypted with OMEMO 2"
     effective in listOf("pq", "pqxdh", "spqr") -> "Encrypted with Ward PQ"
     else -> "Encrypted with OMEMO"
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
-fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: MessageEntity?,
-                   contact: ContactEntity?, modifier: Modifier = Modifier,
-                   onLongPress: () -> Unit, onReply: () -> Unit, onReact: (String) -> Unit) {
+fun MessageItemRow(
+    vm: AppViewModel,
+    chat: ChatEntity,
+    m: MessageEntity,
+    prev: MessageEntity?,
+    contact: ContactEntity?,
+    matrixSession: org.ward.android.matrix.MatrixSession? = null,
+    memberProfilesVer: Long = 0L,
+    seenCount: Int = 0,
+    pollVotes: List<MatrixPollVoteEntity> = emptyList(),
+    modifier: Modifier = Modifier,
+    isHighlighted: Boolean = false,
+    fallbackReplyAuthor: String = "",
+    fallbackReplyPreview: String = "",
+    onJumpToReply: (String) -> Unit = {},
+    onLongPress: () -> Unit,
+    onReply: () -> Unit,
+    onReact: (String) -> Unit
+) {
     val outgoing = m.direction == 1
     val context = LocalContext.current
+    val rowScope = rememberCoroutineScope()
+    val mxSess = matrixSession ?: vm.matrixSession(chat.accountId)
     val grouping = prev != null && prev.direction == m.direction && prev.senderJid == m.senderJid &&
         prev.attachmentsJson == "[]" && m.timestamp - prev.timestamp < 5 * 60_000 && prev.retracted == 0
     val reactions = remember(m.reactionsJson) { parseReactions(m.reactionsJson) }
@@ -965,12 +1628,28 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
     val enter = remember(m.id) { androidx.compose.animation.core.Animatable(if (animateIn) 0f else 1f) }
     LaunchedEffect(m.id) { if (animateIn) enter.animateTo(1f, androidx.compose.animation.core.tween(220)) }
     val bubble = layout == "bubbles"
-    val name = if (chat.isGroup) m.senderName else if (outgoing) "You" else (contact?.name ?: m.senderName)
+    val resolvedMemberName = remember(m.senderJid, memberProfilesVer, mxSess) {
+        mxSess?.memberDisplayName(m.senderJid)
+    }
+    val name = when {
+        outgoing -> if (chat.isGroup && mxSess == null) m.senderName.ifBlank { "You" } else "You"
+        chat.isGroup -> {
+            resolvedMemberName
+                ?: m.senderName.takeIf { it.isNotBlank() && !it.startsWith("@") }
+                ?: m.senderName.ifBlank { m.senderJid.ifBlank { m.sender } }
+        }
+        else -> {
+            contact?.name?.takeIf { it.isNotBlank() && !it.startsWith("@") && !it.startsWith("!") }
+                ?: resolvedMemberName
+                ?: m.senderName.takeIf { it.isNotBlank() && !it.startsWith("@") }
+                ?: chat.displayName
+        }
+    }
     val encKind = m.encryption.ifBlank {
-        if (outgoing) vm.core.effectiveEncryption(chat) else ""
+        if (outgoing) vm.core.effectiveEncryption(chat, mxSess?.account) else ""
     }
     val tintHex = when (encKind) {
-        "pq", "pqxdh", "spqr" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
+        "pq", "pqxdh", "spqr", "matrix_e2ee" -> vm.settings.string("appearance.bubble_color_pq", "#3584E4")
         "omemo", "omemo2", "omemo-legacy" -> vm.settings.string("appearance.bubble_color_omemo", "#3A944A")
         else -> vm.settings.string("appearance.bubble_color_plain", "#E01B24")
     }
@@ -986,14 +1665,40 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
         if (freshSend) flashProgress.animateTo(0f, tween(durationMillis = 2500))
     }
     val encFlashColor = androidx.compose.ui.graphics.lerp(settledOutgoing, parseColor(tintHex), 0.55f)
-    val color = if (!outgoing) receivedColor else androidx.compose.ui.graphics.lerp(settledOutgoing, encFlashColor, flashProgress.value)
+    val baseColor = if (!outgoing) receivedColor else androidx.compose.ui.graphics.lerp(settledOutgoing, encFlashColor, flashProgress.value)
+    val highlightProgress by animateFloatAsState(
+        targetValue = if (isHighlighted) 1f else 0f,
+        animationSpec = tween(durationMillis = if (isHighlighted) 180 else 450),
+        label = "replyHighlight"
+    )
+    val color = if (highlightProgress > 0.001f) {
+        androidx.compose.ui.graphics.lerp(baseColor, MaterialTheme.colorScheme.primary, highlightProgress * 0.28f)
+    } else {
+        baseColor
+    }
     Row(modifier.fillMaxWidth()
             .graphicsLayer { alpha = enter.value; translationY = (1f - enter.value) * 45f }
+            .then(
+                if (highlightProgress > 0.001f) {
+                    Modifier.background(
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f * highlightProgress),
+                        RoundedCornerShape(12.dp)
+                    )
+                } else Modifier
+            )
             .padding(horizontal = 10.dp, vertical = if (grouping || compact) 1.dp else 5.dp),
         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start) {
-        if (!outgoing && !grouping && showMessageAvatar) Avatar(name, 34,
-            photo = if (chat.isGroup) chat.avatar else contact?.avatar ?: chat.avatar,
-            show = if (chat.isGroup) null else contact?.presence)
+        if (!outgoing && !grouping && showMessageAvatar) {
+            val memberPhoto = remember(m.senderJid, memberProfilesVer, mxSess) {
+                mxSess?.memberAvatar(m.senderJid).orEmpty()
+            }
+            val senderPhoto = if (chat.isGroup) {
+                if (mxSess != null) memberPhoto else contact?.avatar.orEmpty()
+            } else {
+                memberPhoto.ifBlank { contact?.avatar?.ifBlank { chat.avatar } ?: chat.avatar }
+            }
+            Avatar(name, 34, photo = senderPhoto, show = if (chat.isGroup || mxSess != null) null else contact?.presence)
+        }
         else if (!outgoing && (grouping || !showMessageAvatar)) Spacer(Modifier.width(if (grouping) 34.dp else 0.dp))
         Spacer(Modifier.width(if (showMessageAvatar || outgoing) 8.dp else 0.dp))
         Column(Modifier.widthIn(max = 560.dp)) {
@@ -1002,7 +1707,8 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                     fontSize = 13.sp, modifier = Modifier.padding(start = if (bubble) 10.dp else 0.dp))
             }
             val singleLine = m.body.isNotBlank() && !m.body.contains('\n') && m.body.length <= 42 &&
-                m.attachmentsJson == "[]" && m.replyTo.isBlank() && m.retracted == 0
+                m.attachmentsJson == "[]" && m.kind != "file" && m.kind != "sticker" &&
+                m.replyTo.isBlank() && m.retracted == 0
             val shape = when {
                 !bubble -> RoundedCornerShape(if (compact) 8.dp else 12.dp)
                 singleLine -> RoundedCornerShape(50)
@@ -1044,19 +1750,63 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                         swipeX = 0f
                     }
                 } else Modifier
-            Surface(color = color, shape = shape,
+            Surface(
+                color = color,
+                shape = shape,
+                border = if (highlightProgress > 0.01f) {
+                    BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = highlightProgress))
+                } else null,
                 tonalElevation = 0.dp,
-                modifier = swipeModifier.combinedClickable(onLongClick = onLongPress, onClick = {})) {
+                modifier = swipeModifier.combinedClickable(onLongClick = onLongPress, onClick = {})
+            ) {
                 Column(Modifier.padding(horizontal = if (bubble) 14.dp else 8.dp,
                     vertical = if (bubble) 10.dp else if (compact) 2.dp else 4.dp)) {
                     if (m.replyTo.isNotBlank()) {
-                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 5.dp)) {
-                            Column(Modifier.padding(8.dp)) {
-                                Text(m.replyAuthor.ifBlank { "Reply" }, fontWeight = FontWeight.Medium, fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.primary)
-                                Text(m.replyPreview.ifBlank { "Message" }, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val parsedFallbackQuote = remember(m.body) {
+                            if (m.body.startsWith("> ")) org.ward.android.matrix.parseMatrixReplyFallbackHeader(m.body) else null
+                        }
+                        val rawAuthorCandidate = m.replyAuthor.takeIf { it.isNotBlank() && !it.startsWith("@") }
+                            ?: fallbackReplyAuthor.takeIf { it.isNotBlank() && !it.startsWith("@") }
+                            ?: m.replyAuthor.ifBlank { fallbackReplyAuthor.ifBlank { parsedFallbackQuote?.first.orEmpty() } }
+                        val shownReplyAuthor = remember(rawAuthorCandidate, memberProfilesVer, mxSess) {
+                            when {
+                                rawAuthorCandidate.startsWith("@") -> mxSess?.memberDisplayName(rawAuthorCandidate) ?: rawAuthorCandidate
+                                rawAuthorCandidate.isNotBlank() -> rawAuthorCandidate
+                                else -> "Reply"
+                            }
+                        }
+                        val shownReplyPreview = m.replyPreview
+                            .ifBlank { fallbackReplyPreview }
+                            .ifBlank { parsedFallbackQuote?.second.orEmpty() }
+                            .ifBlank { "Tap to view original message" }
+                        Surface(
+                            onClick = { onJumpToReply(m.replyTo) },
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 5.dp)
+                        ) {
+                            Row(Modifier.height(IntrinsicSize.Min)) {
+                                Box(
+                                    Modifier
+                                        .width(3.dp)
+                                        .fillMaxHeight()
+                                        .background(MaterialTheme.colorScheme.primary)
+                                )
+                                Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                    Text(
+                                        shownReplyAuthor,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        shownReplyPreview,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }
@@ -1069,16 +1819,89 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                             fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
                             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
                     } else {
-                        val atts: List<Map<String, Any>> = remember(m.attachmentsJson) {
+                        val atts: List<Map<String, Any>> = remember(m.attachmentsJson, m.rawJson, chat.accountId) {
                             val atype = object : com.google.gson.reflect.TypeToken<List<Map<String, Any>>>() {}.type
-                            vm.core.gson.fromJson(m.attachmentsJson, atype) ?: emptyList()
+                            val parsed: List<Map<String, Any>> = vm.core.gson.fromJson(m.attachmentsJson, atype) ?: emptyList()
+                            if (parsed.isNotEmpty()) {
+                                parsed
+                            } else if (m.rawJson.isNotBlank() && (m.kind == "file" || m.kind == "sticker")) {
+                                org.ward.android.matrix.extractMatrixAttachmentsFromEventJson(m.rawJson, chat.accountId)
+                            } else {
+                                emptyList()
+                            }
                         }
                         for (a in atts) {
                             AttachmentView(vm, a)
                             Spacer(Modifier.height(4.dp))
                         }
                         val attachmentNames = atts.mapNotNull { it["name"] as? String }
-                        if (m.kind == "me") {
+                        if (m.threadRootId.isNotBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            ) {
+                                Text(
+                                    "Thread reply",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (m.kind == "poll" && m.rawJson.isNotBlank()) {
+                            val pollId = m.stanzaId ?: m.originId
+                            val ownUid = mxSess?.account?.jid.orEmpty()
+                            MatrixPollCard(
+                                rawJson = m.rawJson,
+                                fallbackBody = m.body,
+                                votes = pollVotes,
+                                ownUserId = ownUid,
+                                canClose = outgoing,
+                                onVote = { answerId ->
+                                    if (pollId.isNotBlank()) {
+                                        vm.core.matrixSession(chat.accountId)?.sendPollVote(chat.jid, pollId, answerId)
+                                    }
+                                },
+                                onClosePoll = {
+                                    if (pollId.isNotBlank()) {
+                                        val s = vm.core.matrixSession(chat.accountId)
+                                        if (s != null) {
+                                            rowScope.launch { s.sendPollEnd(chat.jid, pollId) }
+                                        }
+                                    }
+                                }
+                            )
+                        } else if (m.kind == "location") {
+                            val geoUri = remember(m.rawJson, m.body) {
+                                runCatching {
+                                    val obj = vm.core.gson.fromJson(m.rawJson, com.google.gson.JsonObject::class.java)
+                                    val cObj = obj?.getAsJsonObject("content")
+                                    cObj?.get("geo_uri")?.asString
+                                        ?: cObj?.getAsJsonObject("org.matrix.msc3488.location")?.get("uri")?.asString
+                                        ?: cObj?.getAsJsonObject("m.location")?.get("uri")?.asString
+                                }.getOrNull().orEmpty()
+                            }
+                            Row(
+                                modifier = if (geoUri.startsWith("geo:")) Modifier.clickable {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(geoUri)))
+                                    }
+                                } else Modifier,
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Filled.LocationOn, null, tint = MaterialTheme.colorScheme.primary)
+                                Text(m.body.ifBlank { geoUri.ifBlank { "Shared location" } }, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        } else if (m.kind == "sticker") {
+                            if (atts.isEmpty()) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Filled.EmojiEmotions, null, tint = MaterialTheme.colorScheme.secondary)
+                                    Text("Sticker: ${m.body.ifBlank { "sticker" }}", style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        } else if (m.kind == "me") {
                             val action = m.body.removePrefix("/me ").trimStart()
                             if (action.isNotBlank()) {
                                 val actionName = m.senderName.ifBlank { name }
@@ -1093,9 +1916,67 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                                 }
                             }
                         } else if (m.body.isNotBlank() && m.body !in attachmentNames) {
-                            MarkdownText(m.body, largeEmoji = vm.settings.bool("appearance.large_emoji"),
-                                onLongPress = onLongPress,
-                                onToggleTask = if (m.retracted == 0) { idx -> vm.toggleTask(m, idx) } else null)
+                            val hasSpoiler = m.body.contains("||") && m.body.indexOf("||") < m.body.lastIndexOf("||")
+                            var spoilerRevealed by remember(m.id) { mutableStateOf(false) }
+                            if (hasSpoiler && !spoilerRevealed) {
+                                Surface(
+                                    onClick = { spoilerRevealed = true },
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        "Spoiler (tap to reveal)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            } else {
+                                val rawDisplayBody = if (m.replyTo.isNotBlank() && m.body.startsWith("> ")) {
+                                    val lines = m.body.lines()
+                                    val firstNonQuote = lines.indexOfFirst { !it.startsWith(">") }
+                                    if (firstNonQuote > 0) {
+                                        lines.drop(firstNonQuote).dropWhile { it.isBlank() }.joinToString("\n").ifBlank { m.body }
+                                    } else m.body
+                                } else m.body
+                                val displayBody = if (hasSpoiler) rawDisplayBody.replace("||", "") else rawDisplayBody
+                                MarkdownText(displayBody, largeEmoji = vm.settings.bool("appearance.large_emoji"),
+                                    onLongPress = onLongPress,
+                                    onToggleTask = if (m.retracted == 0) { idx -> vm.toggleTask(m, idx) } else null)
+                                val urlMatch = remember(displayBody) {
+                                    Regex("https://[^\\s\\)\\]>]+").find(displayBody)?.value
+                                }
+                                if (urlMatch != null && mxSess != null) {
+                                    var linkTitle by remember(urlMatch) {
+                                        mutableStateOf(mxSess.cachedUrlPreviewTitle(urlMatch))
+                                    }
+                                    LaunchedEffect(urlMatch) {
+                                        if (linkTitle == null) {
+                                            mxSess.previewUrl(urlMatch).onSuccess { obj ->
+                                                linkTitle = obj.get("og:title")?.asString?.trim().orEmpty()
+                                            }.onFailure {
+                                                linkTitle = ""
+                                            }
+                                        }
+                                    }
+                                    val shownTitle = linkTitle?.takeIf { it.isNotBlank() }
+                                    if (shownTitle != null) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        ) {
+                                            Text(
+                                                shownTitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (m.status == -1 && m.error.isNotBlank()) {
                             Text(m.error, color = MaterialTheme.colorScheme.error, fontSize = 11.sp,
@@ -1123,17 +2004,49 @@ fun MessageItemRow(vm: AppViewModel, chat: ChatEntity, m: MessageEntity, prev: M
                             Icon(when (m.status) { -1 -> Icons.Filled.Error; 0 -> Icons.Filled.Schedule; 3 -> Icons.Filled.DoneAll; 2 -> Icons.Filled.DoneAll; else -> Icons.Filled.Done },
                                 "Status", Modifier.size(13.dp), tint = if (m.status >= 2) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if (seenCount > 0) {
+                            Spacer(Modifier.width(4.dp))
+                            Text("· Seen by $seenCount", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
             if (reactions.isNotEmpty()) {
-                Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    reactions.forEach { r ->
-                        Surface(shape = CircleShape, color = if (r.mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.clickable { r.emoji.forEach { onReact(it) } }) {
-                            Row(Modifier.padding(horizontal = 7.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(r.emoji.joinToString(""), fontSize = 13.sp)
-                                Text(" ${r.who}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val aggregatedReactions = remember(reactions) {
+                    val counts = LinkedHashMap<String, Pair<Int, Boolean>>()
+                    for (r in reactions) {
+                        for (em in r.emoji) {
+                            if (em.isBlank()) continue
+                            val prevEntry = counts[em]
+                            counts[em] = ((prevEntry?.first ?: 0) + 1) to ((prevEntry?.second ?: false) || r.mine)
+                        }
+                    }
+                    counts.entries.map { Triple(it.key, it.value.first, it.value.second) }
+                }
+                FlowRow(
+                    modifier = Modifier.padding(top = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    aggregatedReactions.forEach { (emoji, count, anyMine) ->
+                        Surface(
+                            shape = CircleShape,
+                            color = if (anyMine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (anyMine) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)) else null,
+                            modifier = Modifier.clickable { onReact(emoji) }
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(emoji, fontSize = 13.sp)
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    count.toString(),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (anyMine) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (anyMine) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -1171,6 +2084,7 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
              onScheduleSend: () -> Unit = {},
              onEmoji: () -> Unit = {},
              encryptionColor: Color = MaterialTheme.colorScheme.primary,
+             isEncrypted: Boolean = chat.encryption != "off",
              sendWithEnter: Boolean = true,
              pending: List<PendingAttachment> = emptyList(),
              onRemovePending: (PendingAttachment) -> Unit = {},
@@ -1202,7 +2116,7 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
             AnimatedVisibility(visible = replyTo != null || editing != null,
                 enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (editing != null) Icons.Filled.Edit else Icons.Filled.Reply, null, Modifier.size(18.dp))
+                    Icon(if (editing != null) Icons.Filled.Edit else Icons.AutoMirrored.Filled.Reply, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Column(Modifier.weight(1f)) {
                         Text(if (editing != null) "Edit message" else "Reply to ${replyTo?.senderName}",
@@ -1248,7 +2162,7 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
                             decorationBox = { inner ->
                                 Box(contentAlignment = Alignment.CenterStart) {
                                     if (text.isEmpty()) {
-                                        Text(if (chat.encryption == "off") "Message" else "Encrypted message",
+                                        Text(if (isEncrypted) "Encrypted message" else "Message",
                                             style = MaterialTheme.typography.bodyLarge,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -1293,7 +2207,7 @@ fun Composer(chat: ChatEntity, text: String, onText: (String) -> Unit, replyTo: 
                                         (fadeOut(tween(90)) + scaleOut(targetScale = 0.72f,
                                             animationSpec = tween(130)))
                                 }, label = "composerAction") { sending ->
-                                if (sending) Icon(Icons.Filled.Send, "Send")
+                                if (sending) Icon(Icons.AutoMirrored.Filled.Send, "Send")
                                 else Icon(Icons.Filled.GraphicEq, "Record a voice message")
                             }
                         }
@@ -1336,7 +2250,7 @@ private fun PendingAttachmentTile(item: PendingAttachment, onRemove: () -> Unit)
                     contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 else -> Column(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.InsertDriveFile, null,
+                    Icon(if (item.isVideo) Icons.Filled.Videocam else Icons.AutoMirrored.Filled.InsertDriveFile, null,
                         Modifier.size(28.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
                     Text(item.name, fontSize = 9.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -1956,12 +2870,13 @@ private fun TenorGifSheet(onDismiss: () -> Unit, onPick: (String) -> Unit) {
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(gifs.size, key = { gifs[it] }) { index ->
-                            AsyncImage(model = gifs[index], contentDescription = "GIF",
+                        val uniqueGifs = gifs.distinct()
+                        items(uniqueGifs.size, key = { uniqueGifs[it] }) { index ->
+                            AsyncImage(model = uniqueGifs[index], contentDescription = "GIF",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.aspectRatio(1f)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onPick(gifs[index]) })
+                                    .clickable { onPick(uniqueGifs[index]) })
                         }
                     }
                 }
@@ -2028,6 +2943,7 @@ private fun MessageDetailsDialog(chat: ChatEntity, msg: MessageEntity, onDismiss
     val context = LocalContext.current
     val enc = when (msg.encryption) {
         "pq", "pqxdh", "spqr" -> "Ward PQ"
+        "matrix_e2ee" -> "Matrix E2EE"
         "omemo2" -> "OMEMO 2"
         "omemo" -> "Legacy OMEMO"
         "pgp" -> "OpenPGP"
@@ -2077,14 +2993,33 @@ private fun DetailRow(label: String, value: String, onCopy: (String) -> Unit) {
 @Composable
 fun MessageActionsSheet(vm: AppViewModel, chat: ChatEntity, msg: MessageEntity, onDismiss: () -> Unit,
                         onReply: (MessageEntity) -> Unit, onEdit: (MessageEntity) -> Unit, onCopy: (MessageEntity) -> Unit,
-                        onForward: (MessageEntity) -> Unit, onDetails: (MessageEntity) -> Unit) {
+                        onForward: (MessageEntity) -> Unit, onDetails: (MessageEntity) -> Unit,
+                        isMatrix: Boolean = false, isPinned: Boolean = false,
+                        onReplyInThread: ((MessageEntity) -> Unit)? = null,
+                        onTogglePin: ((MessageEntity) -> Unit)? = null,
+                        onViewSource: ((MessageEntity) -> Unit)? = null,
+                        onReport: ((MessageEntity) -> Unit)? = null) {
     var confirmDelete by remember { mutableStateOf(false) }
     var emojiPicker by remember { mutableStateOf(false) }
-    val occupants = vm.core.session(chat.accountId)?.occupants?.collectAsState()?.value?.get(chat.jid).orEmpty()
-    val moderation = vm.core.session(chat.accountId)?.moderationSupport?.collectAsState()?.value?.get(chat.jid) == true
+    val occupants = vm.core.xmppSession(chat.accountId)?.occupants?.collectAsState()?.value?.get(chat.jid).orEmpty()
+    val moderation = vm.core.xmppSession(chat.accountId)?.moderationSupport?.collectAsState()?.value?.get(chat.jid) == true
     val self = occupants.firstOrNull { it.isSelf }
-    val canModerate = chat.isGroup && moderation &&
-        (self?.role == "moderator" || self?.affiliation == "admin" || self?.affiliation == "owner")
+    val matrixRooms by vm.matrixRooms(chat.accountId).collectAsState(emptyList())
+    val matrixCanRedact = remember(isMatrix, matrixRooms, chat.jid) {
+        if (!isMatrix) false else {
+            val plJson = matrixRooms.firstOrNull { it.roomId == chat.jid }?.powerLevelsJson.orEmpty()
+            val ownUid = vm.matrixSession(chat.accountId)?.account?.jid.orEmpty()
+            runCatching {
+                val pl = vm.core.gson.fromJson(plJson, com.google.gson.JsonObject::class.java)
+                val redactLvl = pl?.get("redact")?.asInt ?: 50
+                val defLvl = pl?.get("users_default")?.asInt ?: 0
+                val ownLvl = pl?.getAsJsonObject("users")?.get(ownUid)?.asInt ?: defLvl
+                ownLvl >= redactLvl
+            }.getOrDefault(false)
+        }
+    }
+    val canModerate = (chat.isGroup && moderation &&
+        (self?.role == "moderator" || self?.affiliation == "admin" || self?.affiliation == "owner")) || matrixCanRedact
     val mine = msg.direction == 1 ||
         (chat.isGroup && chat.ourNick.isNotBlank() && msg.sender.equals(chat.ourNick, ignoreCase = true))
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -2102,10 +3037,22 @@ fun MessageActionsSheet(vm: AppViewModel, chat: ChatEntity, msg: MessageEntity, 
             }
             HorizontalDivider()
             if (msg.retracted == 0) {
-                SheetAction(Icons.Filled.Reply, "Reply") { onReply(msg) }
+                SheetAction(Icons.AutoMirrored.Filled.Reply, "Reply") { onReply(msg) }
+                if (isMatrix && onReplyInThread != null) {
+                    SheetAction(Icons.Filled.Forum, "Reply in thread") { onReplyInThread(msg) }
+                }
                 if (mine && msg.kind != "file") SheetAction(Icons.Filled.Edit, "Edit") { onEdit(msg) }
                 SheetAction(Icons.Filled.ContentCopy, "Copy text") { onCopy(msg) }
-                SheetAction(Icons.Filled.Forward, "Forward") { onForward(msg) }
+                SheetAction(Icons.AutoMirrored.Filled.Forward, "Forward") { onForward(msg) }
+                if (isMatrix && onTogglePin != null) {
+                    SheetAction(Icons.Filled.PushPin, if (isPinned) "Unpin message" else "Pin message") { onTogglePin(msg) }
+                }
+                if (isMatrix && onViewSource != null) {
+                    SheetAction(Icons.Filled.Code, "View source") { onViewSource(msg) }
+                }
+                if (isMatrix && !mine && onReport != null) {
+                    SheetAction(Icons.Filled.Flag, "Report message") { onReport(msg) }
+                }
                 if (mine || canModerate) SheetAction(Icons.Filled.Delete, "Delete for everyone") {
                     if (vm.settings.bool("chats.confirm_delete")) confirmDelete = true else { vm.retract(msg, true); onDismiss() }
                 }
@@ -2243,7 +3190,7 @@ private fun ForwardMessageDialog(vm: AppViewModel, msg: MessageEntity, chats: Li
         title = { Text("Forward to") },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                chats.filter { it.id != msg.chatId }.forEach { target ->
+                chats.filter { it.id != msg.chatId && it.open && (!it.isGroup || it.joined) }.forEach { target ->
                     val account = accounts.firstOrNull { it.id == target.accountId }
                     PanelListItem(
                         headlineContent = { Text(target.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -2270,7 +3217,8 @@ private fun SheetAction(icon: androidx.compose.ui.graphics.vector.ImageVector, l
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?, onDismiss: () -> Unit, onMembers: () -> Unit, onDevices: () -> Unit) {
+fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?, onDismiss: () -> Unit, onMembers: () -> Unit, onDevices: () -> Unit,
+                     onPowerLevels: (() -> Unit)? = null, onPinned: (() -> Unit)? = null) {
     val accounts by vm.accounts.collectAsState()
     var topic by remember(chat.id) { mutableStateOf(chat.subject) }
     var inviteOpen by remember(chat.id) { mutableStateOf(false) }
@@ -2306,12 +3254,56 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
                     FilterChip(selected = notify == v, onClick = { notify = v; vm.setNotify(chat, v) }, label = { Text(l) })
                 }
             }
-            if (!chat.isGroup) {
+            val acc = accounts.firstOrNull { it.id == chat.accountId }
+            val isMatrix = acc?.isMatrix == true
+            val mxSession = if (isMatrix) vm.matrixSession(chat.accountId) else null
+            val isDirectMatrixChat = isMatrix && (chat.type == "chat" || mxSession?.peerUserIdForRoom(chat.jid) != null || chat.memberCount in 1..2)
+            if (!chat.isGroup || isDirectMatrixChat) {
                 PanelListItem(headlineContent = { Text("Devices and keys") }, supportingContent = { Text("Fingerprints and verification") },
                     leadingContent = { Icon(Icons.Filled.Key, null) }, trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
                     modifier = Modifier.clickable { onDevices() })
             }
-            val acc = accounts.firstOrNull { it.id == chat.accountId }
+            val scope = rememberCoroutineScope()
+            if (isMatrix) {
+                Text("Encryption", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    if (chat.encryption == "matrix_e2ee") "End-to-end encrypted (Megolm)" else "Unencrypted Matrix room",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (chat.encryption != "matrix_e2ee") {
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(onClick = { mxSession?.enableRoomEncryption(chat.jid) }) {
+                        Text("Enable Megolm E2EE")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                if (onPowerLevels != null) {
+                    PanelListItem(headlineContent = { Text("Room settings & power levels") },
+                        supportingContent = { Text("Join rules, history visibility, roles, ACL") },
+                        leadingContent = { Icon(Icons.Filled.Tune, null) },
+                        modifier = Modifier.clickable { onPowerLevels() })
+                }
+                if (onPinned != null) {
+                    PanelListItem(headlineContent = { Text("Pinned messages") },
+                        leadingContent = { Icon(Icons.Filled.PushPin, null) },
+                        modifier = Modifier.clickable { onPinned() })
+                }
+                val matrixRooms by vm.matrixRooms(chat.accountId).collectAsState(emptyList())
+                val isFavourite = chat.pinned || matrixRooms.firstOrNull { it.roomId == chat.jid }?.tagsJson?.contains("\"m.favourite\"") == true
+                PanelListItem(headlineContent = { Text(if (isFavourite) "Remove from Favourites" else "Add to Favourites") },
+                    leadingContent = { Icon(Icons.Filled.Star, null) },
+                    modifier = Modifier.clickable {
+                        vm.setPinned(chat, !isFavourite)
+                        onDismiss()
+                    })
+                PanelListItem(headlineContent = { Text("Mark as unread") },
+                    leadingContent = { Icon(Icons.Filled.MarkChatUnread, null) },
+                    modifier = Modifier.clickable {
+                        scope.launch { mxSession?.setMarkedUnread(chat.jid, true) }
+                        onDismiss()
+                    })
+            } else {
             val legacyEnabled = vm.settings.bool("encryption.legacy_omemo")
             val defaultResolved = vm.core.effectiveEncryption(chat.copy(encryption = "default"), acc)
             val defaultChipLabel = when {
@@ -2375,6 +3367,7 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+            }
             Spacer(Modifier.height(12.dp))
             HorizontalDivider()
             if (contact != null) {
@@ -2386,10 +3379,18 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
             PanelListItem(headlineContent = { Text("Clear history…") }, leadingContent = { Icon(Icons.Filled.DeleteSweep, null) },
                 modifier = Modifier.clickable { vm.clearHistory(chat); onDismiss() })
             if (chat.isGroup) {
-                PanelListItem(headlineContent = { Text("Invite…") }, supportingContent = { Text("xmpp:${chat.jid}?join") },
+                val shareUri = if (isMatrix) "https://matrix.to/#/${chat.jid}" else "xmpp:${chat.jid}?join"
+                PanelListItem(headlineContent = { Text("Invite…") }, supportingContent = { Text(shareUri) },
                     leadingContent = { Icon(Icons.Filled.PersonAdd, null) }, modifier = Modifier.clickable { inviteOpen = true })
-                PanelListItem(headlineContent = { Text("Leave group") }, leadingContent = { Icon(Icons.Filled.Logout, null) },
+                PanelListItem(headlineContent = { Text("Leave group") }, leadingContent = { Icon(Icons.AutoMirrored.Filled.Logout, null) },
                     modifier = Modifier.clickable { vm.leaveGroup(chat); onDismiss() })
+                if (isMatrix && !chat.joined) {
+                    PanelListItem(headlineContent = { Text("Forget room") }, leadingContent = { Icon(Icons.Filled.DeleteForever, null) },
+                        modifier = Modifier.clickable {
+                            scope.launch { mxSession?.forgetRoom(chat.jid) }
+                            onDismiss()
+                        })
+                }
             }
         }
     }
@@ -2397,17 +3398,157 @@ fun ChatDetailsSheet(vm: AppViewModel, chat: ChatEntity, contact: ContactEntity?
         Column {
             OutlinedTextField(inviteJid, { inviteJid = it }, label = { Text("Address") }, singleLine = true)
             Spacer(Modifier.height(8.dp))
-            Text("Or share this link: xmpp:${chat.jid}?join", style = MaterialTheme.typography.bodySmall)
+            val shareUri = if (accounts.firstOrNull { it.id == chat.accountId }?.isMatrix == true) "https://matrix.to/#/${chat.jid}" else "xmpp:${chat.jid}?join"
+            Text("Or share this link: $shareUri", style = MaterialTheme.typography.bodySmall)
         }
     }, confirmButton = {
         TextButton(onClick = { if (inviteJid.isNotBlank()) vm.core.session(chat.accountId)?.invite(chat, inviteJid); inviteOpen = false }) { Text("Invite") }
     }, dismissButton = { TextButton(onClick = { inviteOpen = false }) { Text("Cancel") } })
 }
 
+private data class MatrixMemberRow(
+    val userId: String,
+    val displayName: String,
+    val avatarUrl: String,
+    val membership: String,
+    val powerLevel: Int
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MembersSheet(vm: AppViewModel, chat: ChatEntity, onDismiss: () -> Unit) {
-    val occupants = vm.core.session(chat.accountId)?.occupants?.collectAsState()?.value?.get(chat.jid) ?: emptyList()
+fun MembersSheet(
+    vm: AppViewModel,
+    chat: ChatEntity,
+    onMention: ((String) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val mxSession = vm.matrixSession(chat.accountId)
+    if (mxSession != null) {
+        val scope = rememberCoroutineScope()
+        var loading by remember(chat.jid) { mutableStateOf(true) }
+        var members by remember(chat.jid) { mutableStateOf<List<MatrixMemberRow>>(emptyList()) }
+        var ownLevel by remember(chat.jid) { mutableIntStateOf(0) }
+        var kickLevel by remember(chat.jid) { mutableIntStateOf(50) }
+        var banLevel by remember(chat.jid) { mutableIntStateOf(50) }
+        var selected by remember { mutableStateOf<MatrixMemberRow?>(null) }
+
+        suspend fun reloadMembers() {
+            loading = true
+            val info = mxSession.getRoomMembersInfo(chat.jid)
+            if (info != null) {
+                ownLevel = info.get("own_level")?.asInt ?: 0
+                kickLevel = info.get("kick_level")?.asInt ?: 50
+                banLevel = info.get("ban_level")?.asInt ?: 50
+                val list = info.getAsJsonArray("members")?.mapNotNull { el ->
+                    val o = el.asJsonObject
+                    val uid = o.get("user_id")?.asString ?: return@mapNotNull null
+                    MatrixMemberRow(
+                        userId = uid,
+                        displayName = o.get("display_name")?.asString?.takeIf { it.isNotBlank() }
+                            ?: uid.removePrefix("@").substringBefore(':'),
+                        avatarUrl = o.get("avatar_url")?.asString.orEmpty(),
+                        membership = o.get("membership")?.asString ?: "join",
+                        powerLevel = o.get("power_level")?.asInt ?: 0
+                    )
+                }.orEmpty()
+                members = list
+            }
+            loading = false
+        }
+
+        LaunchedEffect(chat.jid) { reloadMembers() }
+
+        ModalBottomSheet(onDismissRequest = onDismiss) {
+            Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${if (members.isNotEmpty()) members.size else chat.memberCount} members",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
+                if (loading && members.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    }
+                } else {
+                    LazyColumn(Modifier.heightIn(max = 500.dp)) {
+                        items(members.distinctBy { it.userId }, key = { it.userId }) { m ->
+                            val isSelf = m.userId == mxSession.account.jid
+                            val roleLabel = when {
+                                m.powerLevel >= 100 -> "Admin (${m.powerLevel})"
+                                m.powerLevel >= 50 -> "Moderator (${m.powerLevel})"
+                                m.membership == "invite" -> "Invited"
+                                else -> "Member"
+                            }
+                            PanelListItem(
+                                headlineContent = { Text(m.displayName + if (isSelf) " (you)" else "") },
+                                supportingContent = { Text("${m.userId} · $roleLabel") },
+                                leadingContent = { Avatar(m.displayName, 36, photo = m.avatarUrl) },
+                                trailingContent = {
+                                    if (m.powerLevel >= 50) {
+                                        Icon(Icons.Filled.Star, "Moderator", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                },
+                                modifier = Modifier.clickable { selected = m }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (selected != null) {
+            val m = selected!!
+            val isSelf = m.userId == mxSession.account.jid
+            AlertDialog(
+                onDismissRequest = { selected = null },
+                title = { Text(m.displayName) },
+                text = {
+                    Column {
+                        Text("${m.userId}\nPower level: ${m.powerLevel}")
+                        Spacer(Modifier.height(8.dp))
+                        if (!isSelf) {
+                            TextButton(onClick = {
+                                selected = null
+                                onDismiss()
+                                vm.addContactAndOpen(chat.accountId, m.userId, m.displayName)
+                            }) { Text("Direct message") }
+                        }
+                        if (onMention != null) {
+                            TextButton(onClick = {
+                                onMention(m.userId)
+                                selected = null
+                                onDismiss()
+                            }) { Text("Mention") }
+                        }
+                        if (!isSelf && ownLevel >= kickLevel && ownLevel > m.powerLevel) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    mxSession.moderateRoomMember(chat.jid, m.userId, "kick")
+                                    reloadMembers()
+                                }
+                                selected = null
+                            }) { Text("Kick") }
+                        }
+                        if (!isSelf && ownLevel >= banLevel && ownLevel > m.powerLevel) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    mxSession.moderateRoomMember(chat.jid, m.userId, "ban")
+                                    reloadMembers()
+                                }
+                                selected = null
+                            }) { Text("Ban") }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { selected = null }) { Text("Close") } }
+            )
+        }
+        return
+    }
+
+    val occupants = vm.core.xmppSession(chat.accountId)?.occupants?.collectAsState()?.value?.get(chat.jid) ?: emptyList()
     var selected by remember { mutableStateOf<OccupantInfo?>(null) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
@@ -2416,7 +3557,7 @@ fun MembersSheet(vm: AppViewModel, chat: ChatEntity, onDismiss: () -> Unit) {
                 TextButton(onClick = { onDismiss() }) { Text("Done") }
             }
             LazyColumn(Modifier.heightIn(max = 500.dp)) {
-                items(occupants, key = { it.nick }) { o ->
+                items(occupants.distinctBy { it.nick }, key = { it.nick }) { o ->
                     PanelListItem(headlineContent = { Text(o.nick + if (o.isSelf) " (you)" else "") },
                         supportingContent = { Text(listOf(o.role, o.affiliation).filter { it != "none" }.joinToString(", ")) },
                         leadingContent = { Avatar(o.nick, 36, show = if (o.status.isBlank()) "available" else "away") },
@@ -2432,12 +3573,122 @@ fun MembersSheet(vm: AppViewModel, chat: ChatEntity, onDismiss: () -> Unit) {
             Column {
                 Text("Role: ${o.role}\nAffiliation: ${o.affiliation}")
                 Spacer(Modifier.height(8.dp))
-                if (o.role == "moderator") TextButton(onClick = { vm.core.session(chat.accountId)?.setRole(chat, o.nick, "participant"); selected = null }) { Text("Remove moderator") }
-                else TextButton(onClick = { vm.core.session(chat.accountId)?.setRole(chat, o.nick, "moderator"); selected = null }) { Text("Make moderator") }
-                TextButton(onClick = { vm.core.session(chat.accountId)?.setRole(chat, o.nick, "visitor"); selected = null }) { Text("Revoke voice") }
-                TextButton(onClick = { vm.core.session(chat.accountId)?.kick(chat, o.nick); selected = null }) { Text("Kick") }
-                if (o.jid.isNotBlank()) TextButton(onClick = { vm.core.session(chat.accountId)?.ban(chat, o.jid); selected = null }) { Text("Ban") }
+                if (o.role == "moderator") TextButton(onClick = { vm.core.xmppSession(chat.accountId)?.setRole(chat, o.nick, "participant"); selected = null }) { Text("Remove moderator") }
+                else TextButton(onClick = { vm.core.xmppSession(chat.accountId)?.setRole(chat, o.nick, "moderator"); selected = null }) { Text("Make moderator") }
+                TextButton(onClick = { vm.core.xmppSession(chat.accountId)?.setRole(chat, o.nick, "visitor"); selected = null }) { Text("Revoke voice") }
+                TextButton(onClick = { vm.core.xmppSession(chat.accountId)?.kick(chat, o.nick); selected = null }) { Text("Kick") }
+                if (o.jid.isNotBlank()) TextButton(onClick = { vm.core.xmppSession(chat.accountId)?.ban(chat, o.jid); selected = null }) { Text("Ban") }
             }
         }, confirmButton = { TextButton(onClick = { selected = null }) { Text("Close") } })
+    }
+}
+
+private val pollGson = com.google.gson.Gson()
+
+internal data class ParsedMatrixPoll(
+    val question: String,
+    val answers: List<Pair<String, String>>,
+    val ended: Boolean,
+    val undisclosed: Boolean
+)
+
+internal fun parseMatrixPoll(rawJson: String, fallbackBody: String): ParsedMatrixPoll? = runCatching {
+    val ev = pollGson.fromJson(rawJson, com.google.gson.JsonObject::class.java) ?: return@runCatching null
+    val ended = ev.get("poll_ended")?.asBoolean ?: false
+    val content = ev.getAsJsonObject("content") ?: return@runCatching null
+    val poll = content.getAsJsonObject("org.matrix.msc3381.poll.start")
+        ?: content.getAsJsonObject("m.poll.start")
+        ?: return@runCatching null
+    val kind = poll.get("kind")?.asString.orEmpty()
+    val undisclosed = kind.contains("undisclosed", ignoreCase = true)
+    val qObj = poll.getAsJsonObject("question")
+    val question = qObj?.get("org.matrix.msc1767.text")?.takeIf { it.isJsonPrimitive }?.asString
+        ?: qObj?.get("m.text")?.takeIf { it.isJsonPrimitive }?.asString
+        ?: qObj?.get("body")?.takeIf { it.isJsonPrimitive }?.asString
+        ?: fallbackBody
+    val answers = poll.getAsJsonArray("answers")?.mapNotNull { el ->
+        val obj = el.asJsonObject
+        val id = obj.get("id")?.asString ?: return@mapNotNull null
+        val label = obj.get("org.matrix.msc1767.text")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: obj.get("m.text")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: obj.get("body")?.takeIf { it.isJsonPrimitive }?.asString
+            ?: id
+        id to label
+    } ?: emptyList()
+    ParsedMatrixPoll(question, answers, ended, undisclosed)
+}.getOrNull()
+
+@Composable
+private fun MatrixPollCard(
+    rawJson: String,
+    fallbackBody: String,
+    votes: List<org.ward.android.data.MatrixPollVoteEntity> = emptyList(),
+    ownUserId: String = "",
+    canClose: Boolean = false,
+    onVote: (String) -> Unit,
+    onClosePoll: (() -> Unit)? = null
+) {
+    val parsed = remember(rawJson, fallbackBody) { parseMatrixPoll(rawJson, fallbackBody) }
+    val voteCounts = remember(votes) {
+        val counts = mutableMapOf<String, Int>()
+        votes.forEach { v ->
+            val arr = runCatching { pollGson.fromJson(v.answerIdsJson, Array<String>::class.java) }.getOrNull()
+            arr?.forEach { ansId -> counts[ansId] = (counts[ansId] ?: 0) + 1 }
+        }
+        counts
+    }
+    val persistedOwnVote = remember(votes, ownUserId) {
+        if (ownUserId.isBlank()) null else {
+            val v = votes.firstOrNull { it.voterUserId == ownUserId }
+            v?.let {
+                runCatching { pollGson.fromJson(it.answerIdsJson, Array<String>::class.java)?.firstOrNull() }.getOrNull()
+            }
+        }
+    }
+    val totalVotes = votes.size
+    val ended = parsed?.ended == true
+    val undisclosed = parsed?.undisclosed == true
+    val showCounts = !undisclosed || ended
+    var votedId by remember(persistedOwnVote) { mutableStateOf(persistedOwnVote) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            parsed?.question ?: fallbackBody.ifBlank { "Poll" },
+            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        val answers = parsed?.answers.orEmpty()
+        for ((id, label) in answers) {
+            val selected = votedId == id
+            val count = voteCounts[id] ?: 0
+            OutlinedButton(
+                enabled = !ended,
+                onClick = {
+                    votedId = id
+                    onVote(id)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = if (selected) ButtonDefaults.outlinedButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                ) else ButtonDefaults.outlinedButtonColors()
+            ) {
+                Text(label, modifier = Modifier.weight(1f))
+                if (showCounts && count > 0) {
+                    Text("$count", style = MaterialTheme.typography.labelSmall)
+                    Spacer(Modifier.width(6.dp))
+                }
+                if (selected) Icon(Icons.Filled.Check, null, modifier = Modifier.size(16.dp))
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (ended) "Poll closed · $totalVotes vote${if (totalVotes == 1) "" else "s"}"
+                else "$totalVotes vote${if (totalVotes == 1) "" else "s"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (canClose && !ended && onClosePoll != null) {
+                TextButton(onClick = onClosePoll) { Text("Close poll") }
+            }
+        }
     }
 }

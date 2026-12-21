@@ -108,7 +108,7 @@ object SettingsSchema {
             "Reply with one-time location and battery when /locate is sent to Saved Messages or by a trusted contact",
             "chats", "Sharing", false),
         l("chats.remote_locate_contacts", "Trusted contacts for /locate",
-            "XMPP addresses (one per line) allowed to ping this phone with /locate in a direct chat",
+            "XMPP or Matrix addresses (one per line) allowed to ping this phone with /locate in a direct chat",
             "chats", "Sharing", emptyList()),
 
         // --------------------------------------------------------------- Calls
@@ -171,7 +171,16 @@ object SettingsSchema {
 
         // ------------------------------------------------------------ Advanced
         i("advanced.keepalive", "Keepalive ping interval", "Seconds between pings that keep the connection alive", "advanced", "Connection", 60, 30, 600, 30, "seconds"),
-        i("advanced.reconnect_cap", "Reconnect delay cap", "Longest wait between reconnection attempts", "advanced", "Connection", 5, 1, 30, 1, "minutes")
+        i("advanced.reconnect_cap", "Reconnect delay cap", "Longest wait between reconnection attempts", "advanced", "Connection", 5, 1, 30, 1, "minutes"),
+
+        // -------------------------------------------------------------- Matrix
+        c("matrix.sync_mode", "Matrix sync mode", "Use Simplified Sliding Sync (MSC4186) when supported, or classic Sync v3", "advanced", "Matrix", "sliding",
+            "sliding" to "Sliding Sync (MSC4186)", "v3" to "Classic Sync v3"),
+        b("matrix.encrypt_new_rooms", "Encrypt new Matrix rooms", "Enable Megolm end-to-end encryption by default for new private rooms and DMs", "encryption", "Matrix E2EE", true),
+        b("matrix.block_unverified", "Block unverified Matrix devices", "Refuse to send encrypted messages to unverified devices", "encryption", "Matrix E2EE", false),
+        b("matrix.auto_backup", "Automatic Matrix key backup", "Back up Megolm room keys to your Matrix account's secret storage", "encryption", "Matrix E2EE", true),
+        b("matrix.private_read_receipts", "Private Matrix read receipts", "Send MSC2285 private read receipts instead of public ones", "chats", "Matrix", false),
+        b("matrix.prefer_matrix_rtc", "Prefer MatrixRTC for group calls", "Use MatrixRTC / LiveKit SFU (MSC3401/4143) when supported by the homeserver", "calls", "Calls", true)
     )
     val byKey = specs.associateBy { it.key }
     fun defaults(): Map<String, Any> = specs.associate { it.key to it.default }

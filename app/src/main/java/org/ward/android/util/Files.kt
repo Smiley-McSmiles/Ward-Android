@@ -1,11 +1,12 @@
 package org.ward.android.util
 
+import org.bouncycastle.crypto.engines.AESEngine
+import org.bouncycastle.crypto.modes.GCMBlockCipher
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.KeyParameter
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 data class AesgcmLink(val httpsUrl: String, val iv: ByteArray, val key: ByteArray, val fragment: String)
 
@@ -16,37 +17,57 @@ object FileCrypto {
     fun encrypt(src: File, dst: File): Pair<ByteArray, ByteArray> {
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-        src.inputStream().use { input ->
-            dst.outputStream().use { output ->
-                val buf = ByteArray(CHUNK)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    output.write(cipher.update(buf, 0, n))
+        val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
+        gcm.init(true, AEADParameters(KeyParameter(key), TAG * 8, iv))
+        try {
+            src.inputStream().use { input ->
+                dst.outputStream().use { output ->
+                    val inBuf = ByteArray(CHUNK)
+                    val outBuf = ByteArray(CHUNK + 32)
+                    while (true) {
+                        val n = input.read(inBuf)
+                        if (n < 0) break
+                        val written = gcm.processBytes(inBuf, 0, n, outBuf, 0)
+                        if (written > 0) output.write(outBuf, 0, written)
+                    }
+                    val finalBuf = ByteArray(gcm.getOutputSize(0).coerceAtLeast(TAG + 16))
+                    val finalLen = gcm.doFinal(finalBuf, 0)
+                    if (finalLen > 0) output.write(finalBuf, 0, finalLen)
                 }
-                output.write(cipher.doFinal())
             }
+        } catch (t: Throwable) {
+            dst.delete()
+            throw t
         }
         return key to iv
     }
 
+    /**
+     * Stream-decrypt an XEP-0454 AES-GCM file in constant O(1) memory (~256 KB RAM regardless of
+     * file size). Android's JCA `AES/GCM/NoPadding` buffers the entire ciphertext in JVM heap
+     * until `doFinal()`, causing OOM on 100+ MB attachments; BouncyCastle's `GCMBlockCipher`
+     * streams plaintext chunks directly to the un-published `.part` temp file and deletes it
+     * immediately if tag verification fails in `doFinal()`.
+     */
     fun decrypt(src: File, dst: File, key: ByteArray, iv: ByteArray) {
         val size = src.length()
         require(size >= TAG) { "encrypted file is too short" }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+        val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
+        gcm.init(false, AEADParameters(KeyParameter(key), TAG * 8, iv))
         try {
             src.inputStream().use { input ->
                 dst.outputStream().use { output ->
-                    val buf = ByteArray(CHUNK)
+                    val inBuf = ByteArray(CHUNK)
+                    val outBuf = ByteArray(CHUNK + 32)
                     while (true) {
-                        val n = input.read(buf)
+                        val n = input.read(inBuf)
                         if (n < 0) break
-                        output.write(cipher.update(buf, 0, n))
+                        val written = gcm.processBytes(inBuf, 0, n, outBuf, 0)
+                        if (written > 0) output.write(outBuf, 0, written)
                     }
-                    output.write(cipher.doFinal())
+                    val finalBuf = ByteArray(gcm.getOutputSize(0).coerceAtLeast(32))
+                    val finalLen = gcm.doFinal(finalBuf, 0)
+                    if (finalLen > 0) output.write(finalBuf, 0, finalLen)
                 }
             }
         } catch (t: Throwable) {

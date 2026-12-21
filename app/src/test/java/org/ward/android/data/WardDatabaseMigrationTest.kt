@@ -88,28 +88,112 @@ class WardDatabaseMigrationTest {
 
             db.query("PRAGMA user_version").use { c ->
                 assertTrue(c.moveToFirst())
-                assertEquals(6, c.getInt(0))
+                assertEquals(9, c.getInt(0))
             }
 
-            // Verify multiple NULL stanzaId messages are allowed and cascade delete works.
+            db.query("SELECT name FROM sqlite_master WHERE type='index' AND name='index_messages_chatId_timestamp_id'").use { c ->
+                assertTrue("composite messages index exists", c.moveToFirst())
+            }
+
+            db.query("SELECT protocol, homeserverUrl, matrixDeviceId, syncToken, matrixRefreshToken, tokenExpiresAt FROM accounts WHERE id = 1").use { c ->
+                assertTrue("account protocol columns exist", c.moveToFirst())
+                assertEquals("xmpp", c.getString(0))
+                assertEquals("", c.getString(1))
+                assertEquals("", c.getString(2))
+                assertEquals("", c.getString(3))
+                assertEquals("", c.getString(4))
+                assertEquals(0L, c.getLong(5))
+            }
+
+            db.query("SELECT threadRootId FROM messages WHERE id = 1").use { c ->
+                assertTrue("message threadRootId exists", c.moveToFirst())
+                assertEquals("", c.getString(0))
+            }
+
+            // Verify Matrix tables exist and support inserts + cascade delete.
             db.execSQL("PRAGMA foreign_keys=ON")
+            db.execSQL("""INSERT INTO matrix_rooms
+                (accountId, roomId, canonicalAlias, roomVersion, roomType, isDirect, prevBatch,
+                 encrypted, encryptionAlgo, rotationMs, rotationMsgs, joinRule, historyVisibility,
+                 powerLevelsJson, tombstoneRoomId, tombstoneBody, pinnedEventIdsJson, tagsJson,
+                 markedUnread, guestAccess, altAliasesJson)
+                VALUES (1, '!room:example.org', '', '10', '', 1, '', 1, 'm.megolm.v1.aes-sha2',
+                        604800000, 100, 'invite', 'shared', '{}', '', '', '[]', '{}', 0, 'forbidden', '[]')""")
+            db.execSQL("""INSERT INTO matrix_space_children
+                (accountId, spaceId, childRoomId, orderKey, suggested)
+                VALUES (1, '!space:example.org', '!room:example.org', '01', 1)""")
+            db.execSQL("""INSERT INTO matrix_devices
+                (accountId, userId, deviceId, displayName, curve25519Key, ed25519Key, trust,
+                 algorithmsJson, signaturesJson, deleted)
+                VALUES (1, '@alice:example.org', 'DEV1', 'Phone', 'k1', 'k2', 'verified', '[]', '{}', 0)""")
+            db.execSQL("""INSERT INTO matrix_reaction_events
+                (accountId, roomId, targetEventId, emoji, reactionEventId)
+                VALUES (1, '!room:example.org', '${'$'}ev1', '👍', '${'$'}react1')""")
+            db.execSQL("""INSERT INTO matrix_read_receipts
+                (accountId, roomId, eventId, userId, receiptType, threadId, ts)
+                VALUES (1, '!room:example.org', '${'$'}ev1', '@bob:example.org', 'm.read', '', 1000)""")
+            db.execSQL("""INSERT INTO matrix_poll_votes
+                (accountId, roomId, pollEventId, voterUserId, answerIdsJson, ts)
+                VALUES (1, '!room:example.org', '${'$'}poll1', '@bob:example.org', '["a1"]', 1000)""")
+
+            // Verify multiple NULL stanzaId messages are allowed and cascade delete works.
             db.execSQL("""INSERT INTO messages
                 (chatId, stanzaId, originId, msgId, sender, senderJid, senderName, occupantId,
                  direction, timestamp, body, isMarkdown, kind, encryption, senderDevice, trust,
                  edited, retracted, replyTo, replyPreview, replyAuthor, status, error, mentionsMe,
-                 reactionsJson, attachmentsJson, rawJson)
+                 reactionsJson, attachmentsJson, rawJson, threadRootId)
                 VALUES (1, NULL, '', '', 'Bob', 'bob@example.org', 'Bob', '', 0, 2,
                         'null stanza 1', 0, 'text', '', 0, '', 0, 0, '', '', '', 0, '', 0,
-                        '[]', '[]', ''),
+                        '[]', '[]', '', ''),
                        (1, NULL, '', '', 'Bob', 'bob@example.org', 'Bob', '', 0, 3,
                         'null stanza 2', 0, 'text', '', 0, '', 0, 0, '', '', '', 0, '', 0,
-                        '[]', '[]', '')""")
+                        '[]', '[]', '', '')""")
             db.query("SELECT COUNT(*) FROM messages WHERE chatId = 1").use { c ->
                 assertTrue(c.moveToFirst())
                 assertEquals(3, c.getInt(0))
             }
+
+            // Verify targeted DAO updates and SQL-windowed queries do not clobber lastActivity/preview.
+            val dao = room.dao()
+            kotlinx.coroutines.runBlocking {
+                dao.updateChatActivity(1L, 9000L, "Latest", "Bob", 4, 1)
+                dao.updateChatMetadata(1L, "groupchat", "Renamed Room", "mxc://ex/av", 42)
+                dao.markChatRead(1L, 3L)
+                val updated = dao.chat(1L)!!
+                assertEquals(9000L, updated.lastActivity)
+                assertEquals("Latest", updated.preview)
+                assertEquals(0, updated.unread)
+                assertEquals("Renamed Room", updated.name)
+                assertEquals(42, updated.memberCount)
+                val afterCount = dao.countMessagesAfter(1L, 2L, 0L)
+                assertEquals(2, afterCount)
+            }
             db.execSQL("DELETE FROM accounts WHERE id = 1")
             db.query("SELECT COUNT(*) FROM messages").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_rooms").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_space_children").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_devices").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_reaction_events").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_read_receipts").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+            db.query("SELECT COUNT(*) FROM matrix_poll_votes").use { c ->
                 assertTrue(c.moveToFirst())
                 assertEquals(0, c.getInt(0))
             }

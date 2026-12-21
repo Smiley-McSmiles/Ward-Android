@@ -58,7 +58,7 @@ private fun StartPage(onSignIn: () -> Unit, onCreate: () -> Unit, onInvite: () -
         Spacer(Modifier.height(20.dp))
         Text("Welcome to Ward", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(10.dp))
-        Text("Private chats and groups on the open XMPP network. Your messages are end-to-end encrypted, and you can use any server, or your own.",
+        Text("Private chats and groups on the open XMPP and Matrix networks. Your messages are end-to-end encrypted, and you can use any server, or your own.",
             style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.widthIn(max = 420.dp))
         Spacer(Modifier.height(30.dp))
@@ -81,7 +81,10 @@ private fun StartPage(onSignIn: () -> Unit, onCreate: () -> Unit, onInvite: () -
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
+    var protocol by remember { mutableStateOf("xmpp") }
     var jid by remember { mutableStateOf("") }
+    var homeserver by remember { mutableStateOf("") }
+    var discoveredInfo by remember { mutableStateOf<org.ward.android.matrix.MatrixServerDiscovery?>(null) }
     var password by remember { mutableStateOf("") }
     var remember by remember { mutableStateOf(true) }
     var advanced by remember { mutableStateOf(false) }
@@ -124,7 +127,7 @@ private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
     LaunchedEffect(state?.state) {
         when (state?.state) {
             "online", "offline", "locked" -> busy = false
-            "error" -> { error = state.error; busy = false }
+            "error", "auth_error" -> { error = state.error; busy = false }
         }
     }
     Scaffold(topBar = {
@@ -137,17 +140,111 @@ private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
         Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Column(Modifier.widthIn(max = 460.dp)) {
-                Text("Your address looks like an email address: name@server",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(20.dp))
-                OutlinedTextField(jid, { jid = it }, label = { Text("Address") }, singleLine = true,
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = protocol == "xmpp",
+                        onClick = { protocol = "xmpp"; error = "" },
+                        label = { Text("XMPP") }
+                    )
+                    FilterChip(
+                        selected = protocol == "matrix",
+                        onClick = { protocol = "matrix"; error = "" },
+                        label = { Text("Matrix") }
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    if (protocol == "matrix") "Your Matrix ID looks like @alice:matrix.org (or enter a homeserver URL)"
+                    else "Your address looks like an email address: name@server",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(
+                    jid,
+                    { jid = it },
+                    label = { Text(if (protocol == "matrix") "Matrix ID or server" else "Address") },
+                    singleLine = true,
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth(), enabled = !busy)
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy
+                )
+                if (protocol == "matrix") {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            homeserver,
+                            { homeserver = it },
+                            label = { Text("Homeserver URL (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            enabled = !busy
+                        )
+                        TextButton(
+                            enabled = !busy && (jid.isNotBlank() || homeserver.isNotBlank()),
+                            onClick = {
+                                scope.launch {
+                                    val target = homeserver.ifBlank { jid }
+                                    val disc = org.ward.android.matrix.MatrixAuth.discoverServer(target)
+                                    discoveredInfo = disc
+                                    if (disc.homeserverUrl.isNotBlank()) homeserver = disc.homeserverUrl
+                                    if (disc.error.isNotBlank()) error = disc.error
+                                }
+                            }
+                        ) { Text("Discover") }
+                    }
+                    discoveredInfo?.let { d ->
+                        if (d.homeserverUrl.isNotBlank()) {
+                            Text(
+                                "Resolved: ${d.homeserverUrl}" +
+                                    (if (d.supportsOidc) " • OIDC/MAS" else if (d.supportsSso) " • SSO" else ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        enabled = !busy && (homeserver.isNotBlank() || jid.isNotBlank()),
+                        onClick = {
+                            busy = true; error = ""
+                            scope.launch {
+                                val target = homeserver.trim().ifBlank {
+                                    org.ward.android.matrix.MatrixAuth.extractServerName(jid)
+                                }
+                                val hs = if (homeserver.isNotBlank()) {
+                                    org.ward.android.matrix.MatrixAuth.discoverServer(target)
+                                        .homeserverUrl
+                                        .ifBlank { org.ward.android.matrix.MatrixAuth.normalizeHomeserverUrl(homeserver) }
+                                } else {
+                                    org.ward.android.matrix.MatrixAuth.discoverServer(target).homeserverUrl
+                                }
+                                if (hs.isBlank()) {
+                                    error = "Could not discover Matrix homeserver. Enter a Homeserver URL or full @user:server."
+                                    busy = false
+                                    return@launch
+                                }
+                                val dbDir = java.io.File(context.filesDir, "matrix/auth").apply { mkdirs() }.absolutePath
+                                org.ward.android.matrix.MatrixAuth.launchBrowserAuth(context, hs, dbDir)
+                                    .onFailure { error = it.message ?: "Browser auth failed" }
+                                busy = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Sign in with browser (OIDC / SSO)")
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(password, { password = it }, label = { Text("Password") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     modifier = Modifier.fillMaxWidth(), enabled = !busy)
+                if (protocol == "xmpp") {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(remember, { remember = it })
@@ -206,6 +303,7 @@ private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
                     Text("Only needed for unusual servers", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                }
                 Spacer(Modifier.height(18.dp))
                 if (state?.state == "connecting" || busy) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -220,6 +318,75 @@ private fun SignInPage(vm: AppViewModel, onBack: () -> Unit) {
                     Spacer(Modifier.height(10.dp))
                 }
                 Button(onClick = {
+                    if (protocol == "matrix") {
+                        val rawUser = jid.trim()
+                        val user = if (rawUser.contains(":") && !rawUser.startsWith("@")) "@$rawUser" else rawUser
+                        if (user.isBlank() || password.isBlank()) {
+                            error = "Enter your Matrix ID (e.g. @alice:matrix.org) and password, or use Browser OIDC/SSO."
+                            return@Button
+                        }
+                        error = ""; busy = true
+                        scope.launch {
+                            val hs = if (homeserver.isNotBlank()) {
+                                org.ward.android.matrix.MatrixAuth.discoverServer(homeserver.trim())
+                                    .homeserverUrl
+                                    .ifBlank { org.ward.android.matrix.MatrixAuth.normalizeHomeserverUrl(homeserver) }
+                            } else {
+                                if (!user.contains(":")) {
+                                    error = "Enter your full Matrix ID (e.g. @alice:matrix.org) or a Homeserver URL"
+                                    busy = false
+                                    return@launch
+                                }
+                                org.ward.android.matrix.MatrixAuth.discoverServer(user).homeserverUrl
+                            }
+                            if (hs.isBlank()) {
+                                error = "Could not discover Matrix homeserver"
+                                busy = false
+                                return@launch
+                            }
+                            val dbDir = java.io.File(context.filesDir, "matrix/pending").apply { mkdirs() }.absolutePath
+                            if (!org.ward.android.matrix.MatrixBridge.isAvailable) {
+                                // Store account with password so MatrixSession connects once native lib is loaded
+                                vm.addMatrixAccount(
+                                    if (user.startsWith("@")) user else "@$user:${org.ward.android.matrix.MatrixAuth.extractServerName(hs)}",
+                                    hs,
+                                    "",
+                                    password
+                                ) { msg -> error = msg }
+                                busy = false
+                                return@launch
+                            }
+                            val cfg = com.google.gson.Gson().toJson(mapOf("homeserver_url" to hs, "data_dir" to dbDir))
+                            val raw = withContext(Dispatchers.IO) {
+                                val h = org.ward.android.matrix.MatrixBridge.createClient(cfg)
+                                if (h == 0L) {
+                                    return@withContext "{\"error\":\"Failed to initialize Matrix HTTP/crypto client\"}"
+                                }
+                                try {
+                                    org.ward.android.matrix.MatrixBridge.loginPassword(h, user, password)
+                                } finally {
+                                    org.ward.android.matrix.MatrixBridge.destroyClient(h)
+                                }
+                            }
+                            val obj = runCatching { com.google.gson.Gson().fromJson(raw, com.google.gson.JsonObject::class.java) }.getOrNull()
+                            val token = obj?.get("access_token")?.asString
+                            val err = obj?.get("error")?.asString
+                            if (!token.isNullOrBlank()) {
+                                vm.addMatrixAccount(
+                                    obj.get("user_id")?.asString ?: user,
+                                    hs,
+                                    obj.get("device_id")?.asString ?: "",
+                                    token,
+                                    refreshToken = obj.get("refresh_token")?.asString ?: "",
+                                    expiresInMs = obj.get("expires_in_ms")?.asLong ?: 0L
+                                ) { msg -> error = msg }
+                            } else {
+                                error = err ?: "Matrix login failed"
+                            }
+                            busy = false
+                        }
+                        return@Button
+                    }
                     val b = JidUtil.bare(jid)
                     when {
                         !JidUtil.valid(b) -> error = "Enter your full address, like alex@example.org"

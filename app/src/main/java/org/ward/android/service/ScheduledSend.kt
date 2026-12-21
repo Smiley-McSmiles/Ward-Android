@@ -143,7 +143,20 @@ object ScheduledSendStore {
             }
             return false
         }
-        val sent = runCatching { core.sendText(chat, message.text, null, silent = message.silent) }.isSuccess
+        val sentMsg = runCatching { core.sendText(chat, message.text, null, silent = message.silent) }.getOrNull()
+        var sent = sentMsg != null
+        if (sentMsg != null && account.isMatrix) {
+            // MatrixSession.sendChat executes asynchronously; wait briefly so goAsync() keeps
+            // the process alive until the HTTP send completes.
+            for (i in 0 until 20) {
+                val cur = core.dao.message(sentMsg.id)
+                if (cur != null && cur.status != 0) {
+                    sent = cur.status > 0
+                    break
+                }
+                delay(250L)
+            }
+        }
         if (sent) {
             remove(context, id, commit = true)
             return true

@@ -17,10 +17,17 @@ data class AccountEntity(
     val isAdmin: Boolean = false,
     val nickname: String = "",
     val avatar: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val protocol: String = "xmpp",
+    val homeserverUrl: String = "",
+    val matrixDeviceId: String = "",
+    val syncToken: String = "",
+    val matrixRefreshToken: String = "",
+    val tokenExpiresAt: Long = 0L
 ) {
-    val domain: String get() = jid.substringAfter('@', jid)
-    val localpart: String get() = jid.substringBefore('@')
+    val isMatrix: Boolean get() = protocol == "matrix"
+    val domain: String get() = if (isMatrix || (jid.startsWith("@") && ':' in jid)) jid.substringAfter(':', jid).lowercase() else jid.substringAfter('@', jid)
+    val localpart: String get() = if (isMatrix || (jid.startsWith("@") && ':' in jid)) jid.removePrefix("@").substringBefore(':') else jid.substringBefore('@')
     val displayName: String get() = label.ifBlank { nickname.ifBlank { jid } }
 }
 
@@ -45,7 +52,13 @@ data class ContactEntity(
     val lastSeen: Long = 0,
     val isGateway: Boolean = false
 ) {
-    val name: String get() = nickname.ifBlank { rosterName.ifBlank { jid.substringBefore('@') } }
+    val name: String
+        get() = nickname.ifBlank {
+            rosterName.ifBlank {
+                if (jid.startsWith("@")) jid.removePrefix("@").substringBefore(':').ifBlank { jid }
+                else jid.substringBefore('@').ifBlank { jid }
+            }
+        }
 }
 
 @Entity(
@@ -90,7 +103,12 @@ data class ChatEntity(
 
 @Entity(
     tableName = "messages",
-    indices = [Index(value = ["chatId", "stanzaId"], unique = true), Index("chatId"), Index("timestamp")],
+    indices = [
+        Index(value = ["chatId", "stanzaId"], unique = true),
+        Index("chatId"),
+        Index("timestamp"),
+        Index(value = ["chatId", "timestamp", "id"])
+    ],
     foreignKeys = [ForeignKey(entity = ChatEntity::class, parentColumns = ["id"], childColumns = ["chatId"], onDelete = ForeignKey.CASCADE)]
 )
 data class MessageEntity(
@@ -121,7 +139,8 @@ data class MessageEntity(
     val mentionsMe: Boolean = false,
     val reactionsJson: String = "[]",
     val attachmentsJson: String = "[]",
-    val rawJson: String = ""
+    val rawJson: String = "",
+    val threadRootId: String = ""
 )
 
 @Entity(
@@ -187,4 +206,106 @@ data class PgpKeyEntity(
     val announced: Boolean = true,
     val firstSeen: Long = System.currentTimeMillis(),
     val lastSeen: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "matrix_rooms",
+    primaryKeys = ["accountId", "roomId"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixRoomEntity(
+    val accountId: Long,
+    val roomId: String,
+    val canonicalAlias: String = "",
+    val roomVersion: String = "",
+    val roomType: String = "",
+    val isDirect: Boolean = false,
+    val prevBatch: String = "",
+    val encrypted: Boolean = false,
+    val encryptionAlgo: String = "",
+    val rotationMs: Long = 604800000L,
+    val rotationMsgs: Int = 100,
+    val joinRule: String = "invite",
+    val historyVisibility: String = "shared",
+    val powerLevelsJson: String = "{}",
+    val tombstoneRoomId: String = "",
+    val tombstoneBody: String = "",
+    val pinnedEventIdsJson: String = "[]",
+    val tagsJson: String = "{}",
+    val markedUnread: Boolean = false,
+    val guestAccess: String = "forbidden",
+    val altAliasesJson: String = "[]"
+)
+
+@Entity(
+    tableName = "matrix_space_children",
+    primaryKeys = ["accountId", "spaceId", "childRoomId"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixSpaceChildEntity(
+    val accountId: Long,
+    val spaceId: String,
+    val childRoomId: String,
+    val orderKey: String = "",
+    val suggested: Boolean = false
+)
+
+@Entity(
+    tableName = "matrix_devices",
+    primaryKeys = ["accountId", "userId", "deviceId"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixDeviceEntity(
+    val accountId: Long,
+    val userId: String,
+    val deviceId: String,
+    val displayName: String = "",
+    val curve25519Key: String = "",
+    val ed25519Key: String = "",
+    val trust: String = "unverified",
+    val algorithmsJson: String = "[]",
+    val signaturesJson: String = "{}",
+    val deleted: Boolean = false
+)
+
+@Entity(
+    tableName = "matrix_reaction_events",
+    primaryKeys = ["accountId", "roomId", "targetEventId", "emoji"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixReactionEventEntity(
+    val accountId: Long,
+    val roomId: String,
+    val targetEventId: String,
+    val emoji: String,
+    val reactionEventId: String
+)
+
+@Entity(
+    tableName = "matrix_read_receipts",
+    primaryKeys = ["accountId", "roomId", "userId", "receiptType", "threadId"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixReadReceiptEntity(
+    val accountId: Long,
+    val roomId: String,
+    val eventId: String,
+    val userId: String,
+    val receiptType: String = "m.read",
+    val threadId: String = "",
+    val ts: Long = 0L
+)
+
+@Entity(
+    tableName = "matrix_poll_votes",
+    primaryKeys = ["accountId", "roomId", "pollEventId", "voterUserId"],
+    foreignKeys = [ForeignKey(entity = AccountEntity::class, parentColumns = ["id"], childColumns = ["accountId"], onDelete = ForeignKey.CASCADE)]
+)
+data class MatrixPollVoteEntity(
+    val accountId: Long,
+    val roomId: String,
+    val pollEventId: String,
+    val voterUserId: String,
+    val answerIdsJson: String = "[]",
+    val ts: Long = 0L
 )

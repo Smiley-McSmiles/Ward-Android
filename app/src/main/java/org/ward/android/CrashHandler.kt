@@ -25,7 +25,13 @@ object CrashHandler {
             runCatching {
                 val sw = java.io.StringWriter()
                 sw.append("Ward crash on ").append(java.util.Date().toString()).append("\n")
-                sw.append(thread.name).append("\n\n")
+                sw.append("App: Ward ").append(BuildConfig.VERSION_NAME)
+                    .append(" (").append(BuildConfig.VERSION_CODE.toString()).append(")\n")
+                sw.append("Device: ").append(android.os.Build.MANUFACTURER).append(" ")
+                    .append(android.os.Build.MODEL)
+                    .append(" · Android ").append(android.os.Build.VERSION.RELEASE)
+                    .append(" (API ").append(android.os.Build.VERSION.SDK_INT.toString()).append(")\n")
+                sw.append("Thread: ").append(thread.name).append("\n\n")
                 throwable.printStackTrace(java.io.PrintWriter(sw))
                 val text = truncateCrashText(sw.toString())
                 appContext.openFileOutput(FILE, Context.MODE_PRIVATE).use { it.write(text.toByteArray()) }

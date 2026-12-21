@@ -2,7 +2,6 @@
 
 package org.ward.android.ui
 
-import android.content.ClipData
 import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.media.MediaMetadataRetriever
@@ -15,28 +14,42 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.ward.android.util.FileCrypto
+import org.ward.android.util.AppLockStore
+import org.ward.android.util.WardFileProvider
 import org.ward.android.xmpp.guessMime
 import java.io.File
 
@@ -60,7 +73,9 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
     val usableName = guessMime(name) != "application/octet-stream" && !name.endsWith(".enc", ignoreCase = true)
     val downloadName = if (usableName || wantedExtension.isBlank()) name else name + wantedExtension
     val size = (a["size"] as? Number)?.toLong() ?: 0L
-    val encrypted = url.startsWith("aesgcm://")
+    val matrixAccountId = (a["matrixAccountId"] as? Number)?.toLong() ?: 0L
+    val matrixFileJson = a["matrixFile"]?.toString().orEmpty()
+    val encrypted = url.startsWith("aesgcm://") || a["encrypted"] == true || matrixFileJson.isNotBlank()
     val pending = a["pending"] == true
     val localPath = a["local"]?.toString()?.takeIf { it.isNotBlank() }
         ?: if (url.startsWith("local://")) url.removePrefix("local://") else null
@@ -71,8 +86,10 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
     var failed by remember(url) { mutableStateOf(false) }
     var loading by remember(url) { mutableStateOf(localFile == null && file == null) }
     var downloadRequested by remember(url) { mutableStateOf(false) }
-    val progressMap by vm.core.downloadProgress.collectAsState()
-    val progress = progressMap[url]
+    val progressFlow = remember(url) {
+        vm.core.downloadProgress.map { it[url] }.distinctUntilChanged()
+    }
+    val progress: Float? = if (file == null) progressFlow.collectAsState(initial = null).value else null
     val context = LocalContext.current
     val autoLimit = (vm.settings.string("attachments.auto_download", "1024").toIntOrNull() ?: 1024) * 1024L
     val allowUnmeteredSetting = vm.settings.bool("attachments.accept_unmetered")
@@ -80,13 +97,19 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
         context.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered == false
     }
     val allowUnmetered = allowUnmeteredSetting && isUnmetered
-    val autoDownload = shouldAutoDownload(file != null, url.startsWith("local://"), size, autoLimit, allowUnmetered)
+    val autoDownload = shouldAutoDownload(
+        hasLocalFile = file != null,
+        isLocalUrl = url.startsWith("local://"),
+        size = if (size == 0L && url.startsWith("mxc://") && mime.startsWith("image/")) 256 * 1024L else size,
+        limitBytes = autoLimit,
+        allowUnmetered = allowUnmetered
+    )
     LaunchedEffect(url, downloadRequested) {
         if (file == null && (autoDownload || downloadRequested)) {
             loading = true
             failed = false
             try {
-                file = vm.core.localFile(url, downloadName, mime)
+                file = vm.core.localFile(url, downloadName, mime, matrixAccountId, matrixFileJson)
                 failed = file == null
             } finally {
                 loading = false
@@ -126,15 +149,53 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
         }
         saveLauncher.launch(downloadName)
     }
+    val metaWidth = (a["width"] as? Number)?.toInt() ?: 0
+    val metaHeight = (a["height"] as? Number)?.toInt() ?: 0
+    val reservedImageModifier = remember(metaWidth, metaHeight) {
+        if (metaWidth > 0 && metaHeight > 0) {
+            val scale = minOf(290f / metaWidth.toFloat(), 320f / metaHeight.toFloat(), 1f)
+            val targetW = (metaWidth * scale).coerceIn(72f, 290f).dp
+            val targetH = (metaHeight * scale).coerceIn(56f, 320f).dp
+            Modifier.size(targetW, targetH)
+        } else {
+            Modifier.widthIn(max = 290.dp).heightIn(min = 72.dp, max = 320.dp)
+        }
+    }
+    var lightboxOpen by remember(url) { mutableStateOf(false) }
     when {
-        mime.startsWith("image/") -> Box(Modifier.widthIn(max = 290.dp).heightIn(max = 320.dp), contentAlignment = Alignment.Center) {
+        mime.startsWith("image/") -> Box(reservedImageModifier, contentAlignment = Alignment.Center) {
             val image = file
             if (image != null) Box {
                 AsyncImage(model = image, contentDescription = name,
-                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).combinedClickable(
-                        onClick = { openWithDefaultApp(context, image, mime) },
-                        onLongClick = { saveFile() }
-                    ), contentScale = ContentScale.Fit)
+                    modifier = (if (metaWidth > 0 && metaHeight > 0) Modifier.fillMaxSize() else Modifier)
+                        .clip(RoundedCornerShape(8.dp))
+                        .combinedClickable(
+                            onClick = { lightboxOpen = true },
+                            onLongClick = { saveFile() }
+                        ), contentScale = ContentScale.Fit)
+                if (lightboxOpen) {
+                    ImageLightboxDialog(
+                        file = image,
+                        name = name,
+                        mime = mime,
+                        onSave = { saveFile() },
+                        onOpenExternal = { openWithDefaultApp(context, image, mime, name) },
+                        onDismiss = { lightboxOpen = false }
+                    )
+                }
+                if (!pending) {
+                    Surface(
+                        onClick = { saveFile() },
+                        color = Color.Black.copy(alpha = 0.45f),
+                        shape = androidx.compose.foundation.shape.CircleShape,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(28.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Download, contentDescription = "Save image",
+                                tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
                 if (pending) Surface(color = Color.Black.copy(alpha = 0.55f), shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp)) {
                     Text("Sending…", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
@@ -154,16 +215,16 @@ fun AttachmentView(vm: AppViewModel, a: Map<String, Any>) {
             }
         }
         mime.startsWith("video/") -> VideoAttachment(file, name, loading, failed, progress, size, encrypted, mime, pending, { failed = false; downloadRequested = true }, ::saveFile)
-        mime.startsWith("audio/") -> AudioAttachment(file, name, loading, failed, progress, mime, vm, url, pending, { downloadRequested = true }, ::saveFile)
+        mime.startsWith("audio/") -> AudioAttachment(file, name, loading, failed, progress, mime, encrypted, pending, { downloadRequested = true }, ::saveFile)
         else -> {
             Row(Modifier.combinedClickable(
                 onClick = {
                     val f = file ?: return@combinedClickable
-                    openWithDefaultApp(context, f, mime)
+                    openWithDefaultApp(context, f, mime, name)
                 },
                 onLongClick = { saveFile() }
             ).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(if (mime.startsWith("video/")) Icons.Filled.Movie else Icons.Filled.InsertDriveFile, null, Modifier.size(30.dp))
+                Icon(Icons.AutoMirrored.Filled.InsertDriveFile, null, Modifier.size(30.dp))
                 Spacer(Modifier.width(8.dp))
                 Column {
                     Text(name, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
@@ -218,7 +279,7 @@ private fun VideoAttachment(file: File?, name: String, loading: Boolean, failed:
     }
     val context = LocalContext.current
     VideoSurface(file = file, aspect = aspect, onLongClick = onLongClick,
-        onOpenExternal = { openWithDefaultApp(context, file, mime) })
+        onOpenExternal = { openWithDefaultApp(context, file, mime, name) })
 
     Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, fontSize = 11.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -377,7 +438,7 @@ private fun VideoSurface(file: File, aspect: Float, onLongClick: () -> Unit,
                     playing = false
                     onOpenExternal()
                 }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Filled.OpenInNew, "Open in video player", Modifier.size(21.dp), tint = Color.White)
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open in video player", Modifier.size(21.dp), tint = Color.White)
                 }
             }
         }
@@ -414,23 +475,171 @@ private fun extensionForMime(raw: String): String = when (raw.substringBefore(';
     else -> ""
 }
 
-private fun openWithDefaultApp(context: android.content.Context, file: File, mime: String) {
-    runCatching {
-        val uri = FileProvider.getUriForFile(context, "org.ward.android.files", file)
-        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri,
-            mime.ifBlank { "application/octet-stream" }).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            clipData = ClipData.newRawUri("", uri)
+@Composable
+private fun ImageLightboxDialog(
+    file: File,
+    name: String,
+    mime: String,
+    onSave: () -> Unit,
+    onOpenExternal: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var scale by remember(file) { mutableFloatStateOf(1f) }
+    var offset by remember(file) { mutableStateOf(Offset.Zero) }
+    var showChrome by remember(file) { mutableStateOf(true) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .pointerInput(file) {
+                    detectTapGestures(
+                        onTap = { showChrome = !showChrome },
+                        onDoubleTap = {
+                            if (scale > 1.05f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        }
+                    )
+                }
+                .pointerInput(file) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                        scale = nextScale
+                        offset = if (nextScale <= 1.01f) {
+                            Offset.Zero
+                        } else {
+                            val maxX = size.width * (nextScale - 1f) * 0.5f
+                            val maxY = size.height * (nextScale - 1f) * 0.5f
+                            Offset(
+                                (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                (offset.y + pan.y).coerceIn(-maxY, maxY)
+                            )
+                        }
+                    }
+                }
+        ) {
+            AsyncImage(
+                model = file,
+                contentDescription = name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            )
+            if (showChrome) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .statusBarsPadding()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                    }
+                    Text(
+                        text = name,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                    )
+                    IconButton(onClick = onSave) {
+                        Icon(Icons.Filled.Download, contentDescription = "Save image", tint = Color.White)
+                    }
+                    IconButton(onClick = { shareFileWithChooser(context, file, mime, name) }) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share image", tint = Color.White)
+                    }
+                    IconButton(onClick = onOpenExternal) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open in another app", tint = Color.White)
+                    }
+                }
+            }
         }
+    }
+}
+
+private fun shareFileWithChooser(
+    context: android.content.Context,
+    file: File,
+    mime: String,
+    displayName: String = file.name
+) {
+    runCatching {
+        val (viewerFile, trueMime) = WardFileProvider.prepareViewerFile(
+            context = context,
+            src = file,
+            displayName = displayName,
+            declaredMime = mime
+        )
+        val uri = FileProvider.getUriForFile(context, "org.ward.android.files", viewerFile)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = trueMime.ifBlank { "image/*" }
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        AppLockStore.beginExternalActivity()
+        context.startActivity(Intent.createChooser(shareIntent, displayName))
+    }.onFailure {
+        AppLockStore.endExternalActivity()
+        android.widget.Toast.makeText(context, "Could not share file", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun openWithDefaultApp(
+    context: android.content.Context,
+    file: File,
+    mime: String,
+    displayName: String = file.name
+) {
+    runCatching {
+        val (viewerFile, trueMime) = WardFileProvider.prepareViewerFile(
+            context = context,
+            src = file,
+            displayName = displayName,
+            declaredMime = mime
+        )
+        val uri = FileProvider.getUriForFile(context, "org.ward.android.files", viewerFile)
+        // Do NOT attach ClipData.newRawUri("", uri) here: newRawUri tags the ClipData as
+        // `text/uri-list`, which causes Google Photos' HostPhotoPagerActivity to treat a single
+        // image URI as an unresolved multi-item collection and loop its circular progress bar
+        // until timeout. FLAG_GRANT_READ_URI_PERMISSION grants read permission to intent.data
+        // directly on ACTION_VIEW.
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, trueMime.ifBlank { "application/octet-stream" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        AppLockStore.beginExternalActivity()
         context.startActivity(intent)
     }.onFailure {
+        AppLockStore.endExternalActivity()
         android.widget.Toast.makeText(context, "No app can open this file", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
 
 @Composable
 private fun AudioAttachment(file: File?, name: String, loading: Boolean, failed: Boolean,
-                            progress: Float?, mime: String, vm: AppViewModel, url: String, pending: Boolean,
+                            progress: Float?, mime: String, encrypted: Boolean, pending: Boolean,
                             onDownload: () -> Unit, onLongClick: () -> Unit) {
     val context = LocalContext.current
     var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
@@ -486,12 +695,18 @@ private fun AudioAttachment(file: File?, name: String, loading: Boolean, failed:
                 Text("Downloading… ${if (progress != null) "${(progress * 100).toInt()}%" else ""}",
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                Text(if (pending) "Sending…" else if (failed) "Download failed" else if (duration > 0) "${duration / 1000}s · encrypted audio" else "Voice message",
+                Text(
+                    when {
+                        pending -> "Sending…"
+                        failed -> "Download failed"
+                        duration > 0 -> "${duration / 1000}s · ${if (encrypted) "encrypted audio" else "audio"}"
+                        else -> "Voice message"
+                    },
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        IconButton(onClick = { if (file == null) onDownload() else openWithDefaultApp(context, file, mime) }, enabled = file != null || !loading) {
-            Icon(if (file == null) Icons.Filled.Download else Icons.Filled.OpenInNew,
+        IconButton(onClick = { if (file == null) onDownload() else openWithDefaultApp(context, file, mime, name) }, enabled = file != null || !loading) {
+            Icon(if (file == null) Icons.Filled.Download else Icons.AutoMirrored.Filled.OpenInNew,
                 if (file == null) "Download audio" else "Open audio with another app")
         }
     }

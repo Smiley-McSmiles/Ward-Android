@@ -10,10 +10,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.WrapText
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.WrapText
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -215,7 +215,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, color: Color = Mat
                                     modifier = Modifier.weight(1f).padding(top = 4.dp))
                                 IconButton(onClick = { wrapped = !wrapped }) {
                                     Icon(
-                                        Icons.Filled.WrapText,
+                                        Icons.AutoMirrored.Filled.WrapText,
                                         "Toggle word wrap",
                                         tint = if (wrapped) MaterialTheme.colorScheme.primary else LocalContentColor.current
                                     )
@@ -674,6 +674,7 @@ private fun appendInline(
                     val allowed = url.startsWith("https://", ignoreCase = true) ||
                         url.startsWith("http://", ignoreCase = true) ||
                         url.startsWith("xmpp:", ignoreCase = true) ||
+                        url.startsWith("matrix:", ignoreCase = true) ||
                         url.startsWith("mailto:", ignoreCase = true)
                     val start = b.length
                     if (allowed) {

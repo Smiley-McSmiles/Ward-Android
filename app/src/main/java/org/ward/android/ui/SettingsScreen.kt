@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,7 +34,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,6 +51,7 @@ import java.io.File
 private fun connectionLabel(state: ConnectionState?): String = when (state?.state) {
     "online" -> "Online"
     "connecting" -> "Connecting…"
+    "auth_error" -> "Session expired — sign in again"
     "error" -> state.error.ifBlank { "Connection error" }
     else -> "Offline"
 }
@@ -55,7 +60,8 @@ private fun connectionLabel(state: ConnectionState?): String = when (state?.stat
 fun SettingsTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long, ConnectionState>,
                 pad: PaddingValues, onAddAccount: () -> Unit, onBack: (() -> Unit)? = null,
                 onSwipeBack: (() -> Unit)? = null,
-                initialPage: String? = null) {
+                initialPage: String? = null,
+                onOpenServerAdmin: (Long) -> Unit = {}) {
     var page by remember(initialPage) { mutableStateOf(initialPage) }
     var search by remember { mutableStateOf("") }
     val snackbar = remember { SnackbarHostState() }
@@ -126,7 +132,7 @@ fun SettingsTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Lon
                         SettingsGroup {
                             if (accounts.isEmpty()) {
                                 PanelListItem(headlineContent = { Text("No accounts yet", style = MaterialTheme.typography.titleMedium) },
-                                    supportingContent = { Text("Add an XMPP account to start messaging.") },
+                                    supportingContent = { Text("Add an XMPP or Matrix account to start messaging.") },
                                     leadingContent = { SettingsIconTile(Icons.Filled.PersonAdd, WardIconColors.green) },
                                     modifier = Modifier.clickable { onAddAccount() })
                             } else {
@@ -218,7 +224,7 @@ fun SettingsTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Lon
                         Column(Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 20.dp)) {
                             Text("Ward ${BuildConfig.VERSION_NAME} for Android", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("XMPP · OMEMO · Markdown", style = MaterialTheme.typography.bodySmall,
+                            Text("XMPP · Matrix · OMEMO · Megolm · Markdown", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -240,7 +246,7 @@ fun SettingsTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Lon
             key(currentPage) {
                 SwipeBack(onBack = { page = null }, enterFromRight = true) {
                     SettingsPage(vm, currentPage, accounts, states, onBack = { page = null },
-                        onNavigate = { page = it }, onAddAccount = onAddAccount)
+                        onNavigate = { page = it }, onAddAccount = onAddAccount, onOpenServerAdmin = onOpenServerAdmin)
                 }
             }
         }
@@ -254,7 +260,7 @@ private fun pageSubtitle(key: String): String? = when (key) {
     "calls" -> "Audio, relay servers and ringtones"
     "attachments" -> "Compression and automatic downloads"
     "notifications" -> "Content, highlighting, quiet hours and sounds"
-    "encryption" -> "OMEMO, OpenPGP, devices and keys"
+    "encryption" -> "OMEMO, Megolm, OpenPGP, devices and keys"
     "privacy" -> "Photo metadata and messages from strangers"
     "security" -> "App lock, screen privacy and failed-attempt protection"
     "accounts" -> "Accounts, photos and status"
@@ -275,7 +281,7 @@ fun SettingsSectionLabel(title: String, subtitle: String? = null) {
 fun pageIcon(key: String) = when (key) {
     "general" -> Icons.Filled.Tune
     "appearance" -> Icons.Filled.Palette
-    "chats" -> Icons.Filled.Chat
+    "chats" -> Icons.AutoMirrored.Filled.Chat
     "calls" -> Icons.Filled.Call
     "attachments" -> Icons.Filled.AttachFile
     "notifications" -> Icons.Filled.Notifications
@@ -307,7 +313,7 @@ fun pageIconColor(key: String): Color = when (key) {
 }
 
 @Composable
-private fun ActionRow(icon: ImageVector, title: String, subtitle: String? = null,
+internal fun ActionRow(icon: ImageVector, title: String, subtitle: String? = null,
                       trailing: String? = null, enabled: Boolean = true,
                       showChevron: Boolean = true,
                       iconColor: Color = WardIconColors.blue, onClick: () -> Unit) {
@@ -328,12 +334,13 @@ private fun ActionRow(icon: ImageVector, title: String, subtitle: String? = null
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, states: Map<Long, ConnectionState>,
-                 onBack: () -> Unit, onNavigate: (String) -> Unit, onAddAccount: () -> Unit = {}) {
+                 onBack: () -> Unit, onNavigate: (String) -> Unit, onAddAccount: () -> Unit = {},
+                 onOpenServerAdmin: (Long) -> Unit = {}) {
     BackHandler { onBack() }
     if (key.startsWith("account:")) {
         val accountId = key.substringAfter(':').toLongOrNull()
         if (accountId == null) { LaunchedEffect(Unit) { onBack() }; return }
-        AccountSettingsPage(vm, accountId, accounts, states, onBack)
+        AccountSettingsPage(vm, accountId, accounts, states, onBack, onOpenServerAdmin)
         return
     }
     if (key == "about") { AboutPage(onBack, onDonate = { onNavigate("donate") }); return }
@@ -353,6 +360,28 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     var cleaning by remember { mutableStateOf(false) }
     var diagRunning by remember { mutableStateOf(false) }
     var diagReport by remember { mutableStateOf<String?>(null) }
+    var matrixActionKind by remember { mutableStateOf<String?>(null) } // verify | recovery | export | import
+    var matrixActionAccount by remember { mutableStateOf<AccountEntity?>(null) }
+    var matrixPickerAction by remember { mutableStateOf<String?>(null) }
+    val matrixAccounts = remember(accounts) { accounts.filter { it.isMatrix } }
+    val hasXmppAccounts = remember(accounts) { accounts.isEmpty() || accounts.any { !it.isMatrix } }
+    val filteredGroups = remember(key, groups, hasXmppAccounts) {
+        if (key == "encryption" && !hasXmppAccounts) {
+            emptyMap()
+        } else {
+            groups
+        }
+    }
+    fun launchMatrixAction(kind: String) {
+        when {
+            matrixAccounts.isEmpty() -> scope.launch { snackbar.showSnackbar("Add a Matrix account first") }
+            matrixAccounts.size == 1 -> {
+                matrixActionAccount = matrixAccounts.first()
+                matrixActionKind = kind
+            }
+            else -> matrixPickerAction = kind
+        }
+    }
     var devicesAccount by remember { mutableStateOf<AccountEntity?>(null) }
     val context = LocalContext.current
     val title = SettingsSchema.pages.firstOrNull { it.first == key }?.second ?: key
@@ -372,7 +401,7 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     ) { pad ->
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(bottom = 34.dp)) {
             item { PageIntro(key) }
-            for ((group, list) in groups) {
+            for ((group, list) in filteredGroups) {
                 item { SettingsSectionLabel(group) }
                 item {
                     SettingsGroup {
@@ -430,33 +459,57 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                             }
                         }
                     }
+                    if (matrixAccounts.isNotEmpty()) {
+                        item { SettingsSectionLabel("Matrix E2EE", "Verify sessions, manage recovery keys, and back up room keys") }
+                        item {
+                            SettingsGroup {
+                                ActionRow(Icons.Filled.VerifiedUser, "SAS / QR Verification",
+                                    "Verify your own Matrix devices or another user’s session",
+                                    iconColor = WardIconColors.green) { launchMatrixAction("verify") }
+                                SettingsDivider()
+                                ActionRow(Icons.Filled.Key, "Recovery Key & Backup",
+                                    "Unlock Secret Storage (SSSS) or set up a Matrix recovery key",
+                                    iconColor = WardIconColors.purple) { launchMatrixAction("recovery") }
+                                SettingsDivider()
+                                ActionRow(Icons.Filled.UploadFile, "Export Matrix room keys",
+                                    "Save an encrypted Megolm key backup file",
+                                    iconColor = WardIconColors.blue) { launchMatrixAction("export") }
+                                SettingsDivider()
+                                ActionRow(Icons.Filled.Download, "Import Matrix room keys",
+                                    "Restore Megolm room keys from an exported backup file",
+                                    iconColor = WardIconColors.teal) { launchMatrixAction("import") }
+                            }
+                        }
+                    }
                     item { SettingsSectionLabel("Maintenance") }
                     item {
                         SettingsGroup {
-                            ActionRow(Icons.Filled.Shield, if (repairingPq) "Repairing Ward PQ…" else "Repair Ward PQ",
-                                "Rotate prekeys, clear stale PQ sessions and publish a fresh bundle",
-                                iconColor = WardIconColors.blue, enabled = !repairingPq) {
-                                repairingPq = true
-                                vm.repairPq { result ->
-                                    repairingPq = false
-                                    scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
-                                        duration = SnackbarDuration.Long) }
+                            if (hasXmppAccounts) {
+                                ActionRow(Icons.Filled.Shield, if (repairingPq) "Repairing Ward PQ…" else "Repair Ward PQ",
+                                    "Rotate prekeys, clear stale PQ sessions and publish a fresh bundle",
+                                    iconColor = WardIconColors.blue, enabled = !repairingPq) {
+                                    repairingPq = true
+                                    vm.repairPq { result ->
+                                        repairingPq = false
+                                        scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
+                                            duration = SnackbarDuration.Long) }
+                                    }
                                 }
-                            }
-                            SettingsDivider()
-                            ActionRow(Icons.Filled.Build, if (repairing) "Repairing OMEMO 2…" else "Repair OMEMO 2",
-                                "Rebuild this device’s OMEMO 2 keys and publish a fresh bundle",
-                                iconColor = WardIconColors.orange, enabled = !repairing) {
-                                repairing = true
-                                vm.repairOmemo2 { result ->
-                                    repairing = false
-                                    scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
-                                        duration = SnackbarDuration.Long) }
+                                SettingsDivider()
+                                ActionRow(Icons.Filled.Build, if (repairing) "Repairing OMEMO 2…" else "Repair OMEMO 2",
+                                    "Rebuild this device’s OMEMO 2 keys and publish a fresh bundle",
+                                    iconColor = WardIconColors.orange, enabled = !repairing) {
+                                    repairing = true
+                                    vm.repairOmemo2 { result ->
+                                        repairing = false
+                                        scope.launch { snackbar.showSnackbar(result, withDismissAction = true,
+                                            duration = SnackbarDuration.Long) }
+                                    }
                                 }
+                                SettingsDivider()
                             }
-                            SettingsDivider()
                             ActionRow(Icons.Filled.BugReport, if (diagRunning) "Running diagnostics…" else "Encryption diagnostics",
-                                "Check PQ, OMEMO 2, and legacy OMEMO health, prekeys, PEP status and recent errors",
+                                "Check PQ, OMEMO 2, legacy OMEMO, and Matrix E2EE health, prekeys, and status",
                                 iconColor = WardIconColors.teal, enabled = !diagRunning) {
                                 diagRunning = true
                                 vm.encryptionDiagnostics { report ->
@@ -508,10 +561,10 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                                 }
                             }
                             SettingsDivider()
-                            ActionRow(Icons.Filled.Code, "XML console", "Watch, search and send raw XMPP stanzas",
+                            ActionRow(Icons.Filled.Code, "Protocol console", "Watch, search and send raw XMPP stanzas or Matrix state events",
                                 iconColor = WardIconColors.blue) { onNavigate("xml") }
                             SettingsDivider()
-                            ActionRow(Icons.Filled.Dns, "Service discovery", "Browse the features a server publishes",
+                            ActionRow(Icons.Filled.Dns, "Service discovery", "Browse server features and discovery metadata",
                                 iconColor = WardIconColors.teal) { onNavigate("disco") }
                         }
                     }
@@ -520,7 +573,7 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                     item {
                         SettingsGroup {
                             if (accounts.isEmpty()) {
-                                ActionRow(Icons.Filled.PersonAdd, "Add account", "Sign in to an XMPP server",
+                                ActionRow(Icons.Filled.PersonAdd, "Add account", "Sign in to an XMPP or Matrix server",
                                     iconColor = WardIconColors.green) { onAddAccount() }
                             } else {
                                 accounts.forEachIndexed { index, acc ->
@@ -528,13 +581,17 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
                                     val conn = states[acc.id]
                                     ActionRow(Icons.Filled.AccountCircle, acc.displayName,
                                         acc.jid + " · " + connectionLabel(conn),
-                                        trailing = if (conn?.state == "online") "Online" else "Connect",
+                                        trailing = when (conn?.state) {
+                                            "online" -> "Online"
+                                            "auth_error" -> "Sign in"
+                                            else -> "Connect"
+                                        },
                                         showChevron = false) {
                                         onNavigate("account:${acc.id}")
                                     }
                                 }
                                 SettingsDivider()
-                                ActionRow(Icons.Filled.PersonAdd, "Add account", "Sign in to another XMPP server",
+                                ActionRow(Icons.Filled.PersonAdd, "Add account", "Sign in to another XMPP or Matrix server",
                                     iconColor = WardIconColors.green) { onAddAccount() }
                             }
                         }
@@ -546,6 +603,69 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
     val devAcc = devicesAccount
     if (devAcc != null) {
         DevicesSheet(vm, devAcc.id, devAcc.jid, own = true) { devicesAccount = null }
+    }
+    matrixPickerAction?.let { kind ->
+        AlertDialog(
+            onDismissRequest = { matrixPickerAction = null },
+            title = { Text("Choose Matrix account") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    matrixAccounts.forEach { acc ->
+                        Surface(
+                            onClick = {
+                                matrixPickerAction = null
+                                matrixActionAccount = acc
+                                matrixActionKind = kind
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = wardPanelColor(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Avatar(acc.displayName, 36, acc.color, photo = acc.avatar)
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(acc.displayName, fontWeight = FontWeight.Medium)
+                                    Text(acc.jid, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { matrixPickerAction = null }) { Text("Cancel") } }
+        )
+    }
+    val mxAcc = matrixActionAccount
+    val mxKind = matrixActionKind
+    if (mxAcc != null && mxKind != null) {
+        val mxSession = vm.core.matrixSession(mxAcc.id)
+        if (mxSession == null) {
+            LaunchedEffect(mxAcc.id, mxKind) {
+                matrixActionKind = null
+                matrixActionAccount = null
+                snackbar.showSnackbar("Connect ${mxAcc.displayName} first")
+            }
+        } else {
+            when (mxKind) {
+                "verify" -> MatrixVerifySheet(mxSession, mxAcc.jid, "*") {
+                    matrixActionKind = null; matrixActionAccount = null
+                }
+                "recovery" -> MatrixRecoverySheet(mxSession) {
+                    matrixActionKind = null; matrixActionAccount = null
+                }
+                "export", "import" -> MatrixKeyBackupFileDialog(
+                    isExport = mxKind == "export",
+                    session = mxSession,
+                    onDone = { msg ->
+                        matrixActionKind = null; matrixActionAccount = null
+                        scope.launch { snackbar.showSnackbar(msg) }
+                    },
+                    onDismiss = { matrixActionKind = null; matrixActionAccount = null }
+                )
+            }
+        }
     }
     val report = diagReport
     if (report != null) {
@@ -590,16 +710,16 @@ fun SettingsPage(vm: AppViewModel, key: String, accounts: List<AccountEntity>, s
 fun PageIntro(key: String) {
     val (icon, title, body) = when (key) {
         "calls" -> Triple(Icons.Filled.Call, "Audio and video calls",
-            "Calls use Jingle signalling with WebRTC media. Relay servers can be discovered from your server or entered manually.")
+            "XMPP calls use Jingle signalling with WebRTC media; Matrix uses VoIP v1 and MatrixRTC/LiveKit when available.")
         "encryption" -> Triple(Icons.Filled.Security, "Private by default",
-            "Ward PQ (post-quantum) is preferred when supported, falling back to OMEMO for other XMPP clients.")
+            "XMPP prefers Ward PQ (post-quantum) and OMEMO; Matrix uses Olm/Megolm E2EE with cross-signing and secret storage.")
         "privacy" -> Triple(Icons.Filled.VisibilityOff, "Control what leaves this device",
             "Strip metadata from photos and decide how Ward handles messages from people you have not added.")
         "notifications" -> Triple(Icons.Filled.Notifications, "Stay reachable, not interrupted",
             "Choose what a notification reveals, when it stays quiet, and which words should always get through.")
         "appearance" -> Triple(Icons.Filled.Palette, "Make Ward yours",
             "Every colour role follows the accent you pick, including cards, sheets, sliders and dialogs.")
-        "chats" -> Triple(Icons.Filled.Chat, "Conversations",
+        "chats" -> Triple(Icons.AutoMirrored.Filled.Chat, "Conversations",
             "Writing behaviour, reactions and the receipts and markers you share with other people.")
         "attachments" -> Triple(Icons.Filled.AttachFile, "Photos, videos and files",
             "Reduce upload sizes without giving up control over what downloads automatically.")
@@ -610,7 +730,7 @@ fun PageIntro(key: String) {
         "advanced" -> Triple(Icons.Filled.Tune, "For troubleshooting",
             "Connection timings and the raw protocol tools used to diagnose a server.")
         "accounts" -> Triple(Icons.Filled.People, "Accounts on this device",
-            "Each account has its own profile, encryption identity and notification behaviour.")
+            "Manage your XMPP and Matrix accounts, each with its own profile, encryption identity and settings.")
         "security" -> Triple(Icons.Filled.Lock, "Lock Ward",
             "A PIN, password or pattern keeps local messages and encryption keys private. You can also block screenshots and the recent-apps preview.")
         else -> Triple(Icons.Filled.Settings, "Preferences", "")
@@ -1116,21 +1236,40 @@ private fun NumberDialog(spec: SettingSpec, value: String, onDismiss: () -> Unit
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity>, states: Map<Long, ConnectionState>,
-                        onBack: () -> Unit) {
+                        onBack: () -> Unit, onOpenServerAdmin: (Long) -> Unit = {}) {
     val acc = accounts.firstOrNull { it.id == id }
     var nick by remember { mutableStateOf(acc?.nickname ?: "") }
     var password by remember { mutableStateOf("") }
+    var oldPassword by remember { mutableStateOf("") }
     var confirmRemove by remember { mutableStateOf(false) }
+    var logoutOnRemove by remember { mutableStateOf(true) }
     var showDevices by remember { mutableStateOf(false) }
     var qrOpen by remember { mutableStateOf(false) }
     var pgpFingerprint by remember { mutableStateOf("") }
     var pgpBusy by remember { mutableStateOf(false) }
     var savingName by remember { mutableStateOf(false) }
     var changingPassword by remember { mutableStateOf(false) }
+    var showMatrixVerify by remember { mutableStateOf(false) }
+    var showMatrixRecovery by remember { mutableStateOf(false) }
+    var matrixKeyBackupExport by remember { mutableStateOf<Boolean?>(null) }
+    var showActiveSessions by remember { mutableStateOf(false) }
+    var showIgnoredUsers by remember { mutableStateOf(false) }
+    var showPushRules by remember { mutableStateOf(false) }
+    var show3pids by remember { mutableStateOf(false) }
+    var showDeactivateConfirm by remember { mutableStateOf(false) }
+    var deviceName by remember(acc?.id) { mutableStateOf("") }
+    var oidcUrl by remember(acc?.id) { mutableStateOf("") }
+    var syncMode by remember(acc?.id) { mutableStateOf("sliding") }
+    var encryptNewRooms by remember(acc?.id) { mutableStateOf(true) }
+    var privateReceipts by remember(acc?.id) { mutableStateOf(false) }
+    var blockUnverified by remember(acc?.id) { mutableStateOf(false) }
+    var preferMatrixRtc by remember(acc?.id) { mutableStateOf(true) }
+    var autoBackup by remember(acc?.id) { mutableStateOf(true) }
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     if (acc == null) { LaunchedEffect(Unit) { onBack() }; return }
+    val matrixSession = if (acc.isMatrix) vm.core.matrixSession(acc.id) else null
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         org.ward.android.util.AppLockStore.endExternalActivity()
         if (uri != null) {
@@ -1145,7 +1284,11 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                     val current = vm.core.account(acc.id) ?: acc
                     vm.core.updateAccount(current.copy(avatar = Uri.fromFile(file).toString()))
                     vm.core.setAccountOption(current, "avatar_dirty", "true")
-                    vm.core.session(acc.id)?.publishAvatar(bytes, mime)
+                    if (acc.isMatrix) {
+                        matrixSession?.updateProfile(nick, file.absolutePath, mime)?.getOrThrow()
+                    } else {
+                        vm.core.xmppSession(acc.id)?.publishAvatar(bytes, mime)
+                    }
                 }
                 val online = vm.core.isOnline(acc.id)
                 snackbar.showSnackbar(result.fold({
@@ -1156,8 +1299,22 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
             }
         }
     }
-    LaunchedEffect(acc.id) { pgpFingerprint = vm.core.accountOption(acc, "pgp_key") }
+    LaunchedEffect(acc.id) {
+        if (acc.isMatrix) {
+            deviceName = vm.core.accountOption(acc, "device_name").ifBlank { "Ward Android" }
+            oidcUrl = vm.core.accountOption(acc, "oidc_account_mgmt_url")
+            syncMode = vm.core.accountOption(acc, "sync_mode").ifBlank { vm.settings.string("matrix.sync_mode", "sliding") }
+            encryptNewRooms = vm.core.accountOption(acc, "encrypt_new_rooms").ifBlank { vm.settings.string("matrix.encrypt_new_rooms", "true") }.toBoolean()
+            privateReceipts = vm.core.accountOption(acc, "private_read_receipts").ifBlank { vm.settings.string("matrix.private_read_receipts", "false") }.toBoolean()
+            blockUnverified = vm.core.accountOption(acc, "block_unverified").ifBlank { vm.settings.string("matrix.block_unverified", "false") }.toBoolean()
+            preferMatrixRtc = vm.core.accountOption(acc, "prefer_matrix_rtc").ifBlank { vm.settings.string("matrix.prefer_matrix_rtc", "true") }.toBoolean()
+            autoBackup = vm.core.accountOption(acc, "auto_backup").ifBlank { vm.settings.string("matrix.auto_backup", "true") }.toBoolean()
+        } else {
+            pgpFingerprint = vm.core.accountOption(acc, "pgp_key")
+        }
+    }
     val state = states[acc.id]
+    var matrixReauthOpen by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -1203,11 +1360,16 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                                 vm.disconnect(acc)
                                 scope.launch { snackbar.showSnackbar("Disconnected ${acc.displayName}") }
                             }) { Text("Disconnect") }
+                        } else if (acc.isMatrix && state?.state == "auth_error") {
+                            Button(onClick = { matrixReauthOpen = true }) { Text("Sign in again") }
                         } else {
                             Button(onClick = {
                                 vm.connect(acc)
                                 scope.launch { snackbar.showSnackbar("Connecting ${acc.displayName}…") }
                             }) { Text("Connect") }
+                            if (acc.isMatrix) {
+                                OutlinedButton(onClick = { matrixReauthOpen = true }) { Text("Sign in again") }
+                            }
                         }
                         OutlinedButton(onClick = { qrOpen = true }) {
                             Icon(Icons.Filled.QrCode2, null, Modifier.size(18.dp))
@@ -1223,7 +1385,7 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                 SettingsGroup {
                     PanelListItem(
                         headlineContent = { Text("Profile photo", style = MaterialTheme.typography.titleMedium) },
-                        supportingContent = { Text("Published with your XMPP profile so contacts see it") },
+                        supportingContent = { Text(if (acc.isMatrix) "Uploaded to your Matrix homeserver (MXC) so contacts see it" else "Published with your XMPP profile so contacts see it") },
                         leadingContent = { Avatar(acc.displayName, 40, acc.color, photo = acc.avatar) },
                         trailingContent = {
                             OutlinedButton(onClick = {
@@ -1234,18 +1396,24 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                         })
                     SettingsDivider()
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        OutlinedTextField(nick, { nick = it }, label = { Text("Nickname") },
+                        OutlinedTextField(nick, { nick = it }, label = { Text(if (acc.isMatrix) "Display name" else "Nickname") },
                             modifier = Modifier.fillMaxWidth(), singleLine = true)
                         Spacer(Modifier.height(10.dp))
                         Button(enabled = !savingName, onClick = {
                             savingName = true
                             scope.launch {
-                                runCatching {
+                                val res = runCatching {
                                     vm.core.updateAccount(acc.copy(nickname = nick))
-                                    vm.core.session(acc.id)?.publishNick(nick)
+                                    if (acc.isMatrix) {
+                                        matrixSession?.updateProfile(nick)?.getOrThrow()
+                                    } else {
+                                        vm.core.xmppSession(acc.id)?.publishNick(nick)
+                                    }
                                 }
                                 savingName = false
-                                snackbar.showSnackbar(if (nick.isBlank()) "Nickname cleared" else "Nickname saved")
+                                snackbar.showSnackbar(res.fold({
+                                    if (nick.isBlank()) "Name cleared" else "Display name saved"
+                                }, { "Saved locally; server update failed: ${it.message}" }))
                             }
                         }) { Text(if (savingName) "Saving…" else "Save name") }
                     }
@@ -1255,74 +1423,257 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
             item { SettingsSectionLabel("Security") }
             item {
                 SettingsGroup {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        OutlinedTextField(password, { password = it }, label = { Text("New password") },
-                            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
-                            singleLine = true, supportingText = { Text("At least six characters. Changes the password on the server.") })
-                        Spacer(Modifier.height(10.dp))
-                        Button(enabled = password.length >= 6 && !changingPassword, onClick = {
-                            changingPassword = true
-                            scope.launch {
-                                try {
-                                    val serverResult = runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            val conn = vm.core.session(acc.id)?.connection ?: error("Connect this account first")
-                                            org.jivesoftware.smackx.iqregister.AccountManager.getInstance(conn).changePassword(password)
-                                        }
-                                    }
-                                    if (serverResult.isFailure) {
-                                        snackbar.showSnackbar("Could not change the password: ${serverResult.exceptionOrNull()?.message ?: "unknown error"}")
-                                        return@launch
-                                    }
-                                    val encrypted = SecretStore.encryptOrNull(password)
-                                    val msg = if (encrypted != null) {
-                                        vm.core.updateAccount(acc.copy(encryptedPassword = encrypted))
-                                        "Password changed"
-                                    } else {
-                                        "Password changed on server, but could not save locally"
-                                    }
-                                    password = ""
-                                    snackbar.showSnackbar(msg)
-                                } finally {
-                                    changingPassword = false
-                                }
+                    if (acc.isMatrix && oidcUrl.isNotBlank()) {
+                        ActionRow(Icons.Filled.OpenInBrowser, "Manage account in browser (OIDC / MAS)",
+                            oidcUrl, iconColor = WardIconColors.blue) {
+                            runCatching {
+                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(oidcUrl)))
                             }
-                        }) { Text(if (changingPassword) "Changing…" else "Change password") }
+                        }
+                    } else {
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            if (acc.isMatrix) {
+                                OutlinedTextField(oldPassword, { oldPassword = it }, label = { Text("Current password") },
+                                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true)
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            OutlinedTextField(password, { password = it }, label = { Text("New password") },
+                                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
+                                singleLine = true, supportingText = { Text("At least six characters. Changes the password on the server.") })
+                            Spacer(Modifier.height(10.dp))
+                            Button(enabled = password.length >= 6 && !changingPassword && (!acc.isMatrix || oldPassword.isNotBlank()), onClick = {
+                                changingPassword = true
+                                scope.launch {
+                                    try {
+                                        if (acc.isMatrix) {
+                                            val ms = matrixSession ?: run {
+                                                snackbar.showSnackbar("Connect this Matrix account first")
+                                                return@launch
+                                            }
+                                            ms.changePassword(oldPassword, password, logoutDevices = false)
+                                                .onSuccess {
+                                                    password = ""
+                                                    oldPassword = ""
+                                                    snackbar.showSnackbar("Matrix password changed")
+                                                }
+                                                .onFailure {
+                                                    snackbar.showSnackbar("Could not change password: ${it.message}")
+                                                }
+                                        } else {
+                                            val serverResult = runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    val conn = vm.core.xmppSession(acc.id)?.connection ?: error("Connect this account first")
+                                                    org.jivesoftware.smackx.iqregister.AccountManager.getInstance(conn).changePassword(password)
+                                                }
+                                            }
+                                            if (serverResult.isFailure) {
+                                                snackbar.showSnackbar("Could not change the password: ${serverResult.exceptionOrNull()?.message ?: "unknown error"}")
+                                                return@launch
+                                            }
+                                            val encrypted = SecretStore.encryptOrNull(password)
+                                            val msg = if (encrypted != null) {
+                                                vm.core.updateAccount(acc.copy(encryptedPassword = encrypted))
+                                                "Password changed"
+                                            } else {
+                                                "Password changed on server, but could not save locally"
+                                            }
+                                            password = ""
+                                            snackbar.showSnackbar(msg)
+                                        }
+                                    } finally {
+                                        changingPassword = false
+                                    }
+                                }
+                            }) { Text(if (changingPassword) "Changing…" else "Change password") }
+                        }
                     }
                     SettingsDivider()
                     ActionRow(Icons.Filled.Devices, "Devices and keys",
-                        "Fingerprints, trust and encrypted backups for your own OMEMO devices") { showDevices = true }
+                        if (acc.isMatrix) "Olm/Megolm device keys and verification status"
+                        else "Fingerprints, trust and encrypted backups for your own OMEMO devices") { showDevices = true }
                 }
             }
 
-            item { SettingsSectionLabel("OpenPGP") }
-            item {
-                SettingsGroup {
-                    ActionRow(Icons.Filled.VpnKey, if (pgpFingerprint.isBlank()) "Generate OpenPGP key" else "OpenPGP key",
-                        if (pgpFingerprint.isBlank()) "No key yet; one is generated the first time you use OpenPGP"
-                        else formatFingerprint(pgpFingerprint),
-                        trailing = if (pgpBusy) "Working…" else if (pgpFingerprint.isBlank()) "Generate" else "Republish",
-                        showChevron = false, enabled = !pgpBusy) {
-                        pgpBusy = true
-                        scope.launch {
-                            val result = runCatching {
-                                withContext(Dispatchers.IO) {
-                                    val secret = org.ward.android.xmpp.OpenPgp.ensureKey(vm.core, acc)
-                                    val fp = org.ward.android.xmpp.OpenPgp.fingerprint(secret)
-                                    vm.core.setAccountOption(acc, "pgp_key", fp)
-                                    vm.core.dao.insertPgpKey(PgpKeyEntity(acc.id, acc.jid, fp,
-                                        org.ward.android.xmpp.OpenPgp.publicArmor(secret), name = acc.displayName, trust = "verified"))
-                                    fp
+            if (acc.isMatrix) {
+                item { SettingsSectionLabel("Matrix Connection & Device") }
+                item {
+                    SettingsGroup {
+                        PanelListItem(
+                            headlineContent = { Text("Homeserver URL", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text(acc.homeserverUrl.ifBlank { "https://${acc.domain}" }) },
+                            leadingContent = { SettingsIconTile(Icons.Filled.Dns, WardIconColors.blue) }
+                        )
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("Device ID", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text(acc.matrixDeviceId.ifBlank { "Not assigned yet" }, fontFamily = FontFamily.Monospace) },
+                            leadingContent = { SettingsIconTile(Icons.Filled.PermDeviceInformation, WardIconColors.teal) }
+                        )
+                        SettingsDivider()
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            OutlinedTextField(deviceName, { deviceName = it }, label = { Text("Device display name") },
+                                singleLine = true, modifier = Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(8.dp))
+                            Button(enabled = deviceName.isNotBlank() && acc.matrixDeviceId.isNotBlank(), onClick = {
+                                scope.launch {
+                                    vm.core.setAccountOption(acc, "device_name", deviceName.trim())
+                                    matrixSession?.renameDevice(acc.matrixDeviceId, deviceName.trim())
+                                        ?.onSuccess { snackbar.showSnackbar("Device renamed") }
+                                        ?.onFailure { snackbar.showSnackbar("Rename failed: ${it.message}") }
+                                }
+                            }) { Text("Save device name") }
+                        }
+                        SettingsDivider()
+                        val upEndpoint = org.ward.android.matrix.MatrixPushRegistrar.savedEndpoint(context)
+                        ActionRow(Icons.Filled.NotificationsActive, "UnifiedPush",
+                            if (upEndpoint.isNotBlank()) "Registered: $upEndpoint" else "Not registered (using background sync)",
+                            trailing = "Re-register", showChevron = false) {
+                            if (upEndpoint.isNotBlank() && matrixSession != null) {
+                                matrixSession.registerUnifiedPush(upEndpoint)
+                                scope.launch { snackbar.showSnackbar("Re-registered UnifiedPush pusher") }
+                            } else {
+                                scope.launch { snackbar.showSnackbar("No UnifiedPush distributor endpoint available") }
+                            }
+                        }
+                    }
+                }
+
+                item { SettingsSectionLabel("Matrix Behaviour & E2EE") }
+                item {
+                    SettingsGroup {
+                        PanelListItem(
+                            headlineContent = { Text("Sync mode", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text(if (syncMode == "sliding") "Sliding Sync (MSC4186)" else "Classic Sync v3") },
+                            trailingContent = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    FilterChip(selected = syncMode == "sliding", onClick = {
+                                        syncMode = "sliding"
+                                        scope.launch { vm.core.setAccountOption(acc, "sync_mode", "sliding") }
+                                    }, label = { Text("Sliding") })
+                                    FilterChip(selected = syncMode == "v3", onClick = {
+                                        syncMode = "v3"
+                                        scope.launch { vm.core.setAccountOption(acc, "sync_mode", "v3") }
+                                    }, label = { Text("v3") })
                                 }
                             }
-                            pgpBusy = false
-                            result.onSuccess {
-                                pgpFingerprint = it
-                                vm.core.session(acc.id)?.ensurePgp()
+                        )
+                        SettingsDivider()
+                        SwitchListItem("Encrypt new rooms", "Enable Megolm E2EE for new private rooms & DMs", encryptNewRooms) {
+                            encryptNewRooms = it
+                            scope.launch { vm.core.setAccountOption(acc, "encrypt_new_rooms", it.toString()) }
+                        }
+                        SettingsDivider()
+                        SwitchListItem("Private read receipts", "Send MSC2285 private read receipts", privateReceipts) {
+                            privateReceipts = it
+                            scope.launch { vm.core.setAccountOption(acc, "private_read_receipts", it.toString()) }
+                        }
+                        SettingsDivider()
+                        SwitchListItem("Block unverified devices", "Refuse to encrypt for unverified Matrix devices", blockUnverified) {
+                            blockUnverified = it
+                            scope.launch { vm.core.setAccountOption(acc, "block_unverified", it.toString()) }
+                        }
+                        SettingsDivider()
+                        SwitchListItem("Prefer MatrixRTC", "Use MatrixRTC / LiveKit SFU for group calls", preferMatrixRtc) {
+                            preferMatrixRtc = it
+                            scope.launch { vm.core.setAccountOption(acc, "prefer_matrix_rtc", it.toString()) }
+                        }
+                        SettingsDivider()
+                        SwitchListItem("Automatic key backup", "Back up room keys to Secret Storage", autoBackup) {
+                            autoBackup = it
+                            scope.launch { vm.core.setAccountOption(acc, "auto_backup", it.toString()) }
+                        }
+                    }
+                }
+
+                item { SettingsSectionLabel("Matrix Sessions, Keys & Moderation") }
+                item {
+                    SettingsGroup {
+                        ActionRow(Icons.Filled.DevicesOther, "Active sessions",
+                            "View all signed-in Matrix devices and sign out remotely",
+                            iconColor = WardIconColors.blue) { showActiveSessions = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.Block, "Ignored users",
+                            "Manage Matrix users muted across all rooms",
+                            iconColor = WardIconColors.orange) { showIgnoredUsers = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.VerifiedUser, "SAS / QR Verification",
+                            "Verify this device or another session",
+                            iconColor = WardIconColors.green) { showMatrixVerify = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.Key, "Recovery Key & Backup",
+                            "Unlock Secret Storage (SSSS) or create a recovery key",
+                            iconColor = WardIconColors.purple) { showMatrixRecovery = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.UploadFile, "Export room keys",
+                            "Save an encrypted Megolm key backup file",
+                            iconColor = WardIconColors.teal) { matrixKeyBackupExport = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.Download, "Import room keys",
+                            "Restore Megolm keys from a backup file",
+                            iconColor = WardIconColors.blue) { matrixKeyBackupExport = false }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.AdminPanelSettings, "Server administration",
+                            "Manage Synapse / Conduwuit / CS API server tools",
+                            iconColor = WardIconColors.purple) { onOpenServerAdmin(acc.id) }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.NotificationsActive, "Push rules & keywords",
+                            "Manage keyword notifications and Matrix push rules",
+                            iconColor = WardIconColors.orange) { showPushRules = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.Email, "Email addresses (3PIDs)",
+                            "Bind or remove email addresses on your Matrix account",
+                            iconColor = WardIconColors.blue) { show3pids = true }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.CloudUpload, "Upload room keys to backup",
+                            "Upload Megolm session keys to your server key backup",
+                            iconColor = WardIconColors.teal) {
+                            scope.launch {
+                                val res = matrixSession?.uploadRoomKeysToBackup()
+                                snackbar.showSnackbar(res?.fold({ "Uploaded keys to backup" }, { it.message ?: "Backup upload failed" }) ?: "Not connected")
                             }
-                            snackbar.showSnackbar(result.fold({ "OpenPGP key published" }, {
-                                "Could not create the key: ${it.message ?: "unknown error"}"
-                            }))
+                        }
+                        SettingsDivider()
+                        ActionRow(Icons.Filled.Key, "Request missing E2EE secrets",
+                            "Gossip cross-signing & backup secrets from your other verified devices",
+                            iconColor = WardIconColors.green) {
+                            scope.launch {
+                                val res = matrixSession?.requestMissingSecrets()
+                                snackbar.showSnackbar(res?.fold({ "Requested missing secrets from other devices" }, { it.message ?: "Secret request failed" }) ?: "Not connected")
+                            }
+                        }
+                    }
+                }
+            } else {
+                item { SettingsSectionLabel("OpenPGP") }
+                item {
+                    SettingsGroup {
+                        ActionRow(Icons.Filled.VpnKey, if (pgpFingerprint.isBlank()) "Generate OpenPGP key" else "OpenPGP key",
+                            if (pgpFingerprint.isBlank()) "No key yet; one is generated the first time you use OpenPGP"
+                            else formatFingerprint(pgpFingerprint),
+                            trailing = if (pgpBusy) "Working…" else if (pgpFingerprint.isBlank()) "Generate" else "Republish",
+                            showChevron = false, enabled = !pgpBusy) {
+                            pgpBusy = true
+                            scope.launch {
+                                val result = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val secret = org.ward.android.xmpp.OpenPgp.ensureKey(vm.core, acc)
+                                        val fp = org.ward.android.xmpp.OpenPgp.fingerprint(secret)
+                                        vm.core.setAccountOption(acc, "pgp_key", fp)
+                                        vm.core.dao.insertPgpKey(PgpKeyEntity(acc.id, acc.jid, fp,
+                                            org.ward.android.xmpp.OpenPgp.publicArmor(secret), name = acc.displayName, trust = "verified"))
+                                        fp
+                                    }
+                                }
+                                pgpBusy = false
+                                result.onSuccess {
+                                    pgpFingerprint = it
+                                    vm.core.xmppSession(acc.id)?.ensurePgp()
+                                }
+                                snackbar.showSnackbar(result.fold({ "OpenPGP key published" }, {
+                                    "Could not create the key: ${it.message ?: "unknown error"}"
+                                }))
+                            }
                         }
                     }
                 }
@@ -1336,16 +1687,324 @@ fun AccountSettingsPage(vm: AppViewModel, id: Long, accounts: List<AccountEntity
                         supportingContent = { Text("The account stays on the server; local history and keys are deleted.") },
                         leadingContent = { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.error) },
                         modifier = Modifier.clickable { confirmRemove = true })
+                    if (acc.isMatrix) {
+                        SettingsDivider()
+                        PanelListItem(headlineContent = { Text("Deactivate Matrix account permanently…",
+                            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("Permanently deactivates this account on the homeserver.") },
+                            leadingContent = { Icon(Icons.Filled.PersonOff, null, tint = MaterialTheme.colorScheme.error) },
+                            modifier = Modifier.clickable { showDeactivateConfirm = true })
+                    }
                 }
             }
         }
     }
     if (showDevices) DevicesSheet(vm, acc.id, acc.jid, own = true, onDismiss = { showDevices = false })
-    if (qrOpen) QrCodeDialog("Scan to add ${acc.displayName}", "xmpp:${acc.jid}", onDismiss = { qrOpen = false })
-    if (confirmRemove) AlertDialog(onDismissRequest = { confirmRemove = false }, title = { Text("Remove ${acc.jid}?") },
-        text = { Text("Ward forgets this account and its local history. The account itself keeps existing on the server.") },
-        confirmButton = { TextButton(onClick = { confirmRemove = false; vm.deleteAccount(acc); onBack() }) { Text("Remove") } },
-        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } })
+    if (qrOpen) {
+        val qrContent = if (acc.isMatrix) "https://matrix.to/#/${acc.jid}" else "xmpp:${acc.jid}"
+        QrCodeDialog("Scan to add ${acc.displayName}", qrContent, onDismiss = { qrOpen = false })
+    }
+    if (showMatrixVerify && matrixSession != null) {
+        MatrixVerifySheet(matrixSession, acc.jid, "*") { showMatrixVerify = false }
+    }
+    if (showMatrixRecovery && matrixSession != null) {
+        MatrixRecoverySheet(matrixSession) { showMatrixRecovery = false }
+    }
+    if (showPushRules && matrixSession != null) {
+        MatrixPushRulesDialog(matrixSession) { showPushRules = false }
+    }
+    if (show3pids && matrixSession != null) {
+        Matrix3pidsDialog(matrixSession) { show3pids = false }
+    }
+    if (showDeactivateConfirm && matrixSession != null) {
+        var eraseData by remember { mutableStateOf(false) }
+        var authPass by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showDeactivateConfirm = false },
+            title = { Text("Deactivate Matrix Account") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("This permanently deactivates ${acc.jid} on the server and cannot be undone.")
+                    OutlinedTextField(authPass, { authPass = it }, label = { Text("Password (if required)") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = eraseData, onCheckedChange = { eraseData = it })
+                        Text("Erase account data on server")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        val authJson = if (authPass.isNotBlank()) {
+                            com.google.gson.Gson().toJson(mapOf("type" to "m.login.password", "user" to acc.jid, "password" to authPass))
+                        } else ""
+                        scope.launch {
+                            val res = matrixSession.deactivateAccount(eraseData, authJson)
+                            showDeactivateConfirm = false
+                            res.onSuccess {
+                                vm.deleteAccount(acc)
+                                onBack()
+                            }.onFailure {
+                                snackbar.showSnackbar(it.message ?: "Deactivation failed")
+                            }
+                        }
+                    }
+                ) { Text("Deactivate") }
+            },
+            dismissButton = { TextButton(onClick = { showDeactivateConfirm = false }) { Text("Cancel") } }
+        )
+    }
+    matrixKeyBackupExport?.let { isExport ->
+        if (matrixSession != null) {
+            MatrixKeyBackupFileDialog(
+                isExport = isExport,
+                session = matrixSession,
+                onDone = { msg ->
+                    matrixKeyBackupExport = null
+                    scope.launch { snackbar.showSnackbar(msg) }
+                },
+                onDismiss = { matrixKeyBackupExport = null }
+            )
+        }
+    }
+    if (showActiveSessions && matrixSession != null) {
+        MatrixActiveSessionsDialog(acc, matrixSession, onMessage = { msg ->
+            scope.launch { snackbar.showSnackbar(msg) }
+        }) { showActiveSessions = false }
+    }
+    if (matrixReauthOpen && acc.isMatrix) {
+        MatrixReauthDialog(
+            account = acc,
+            vm = vm,
+            onDismiss = { matrixReauthOpen = false },
+            onReauthenticated = {
+                scope.launch { snackbar.showSnackbar("Matrix session refreshed (E2EE keys preserved)") }
+            }
+        )
+    }
+    if (showIgnoredUsers && matrixSession != null) {
+        MatrixIgnoredUsersDialog(matrixSession, onMessage = { msg ->
+            scope.launch { snackbar.showSnackbar(msg) }
+        }) { showIgnoredUsers = false }
+    }
+    if (confirmRemove) AlertDialog(
+        onDismissRequest = { confirmRemove = false },
+        title = { Text("Remove ${acc.jid}?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Ward forgets this account and its local history. The account itself keeps existing on the server.")
+                if (acc.isMatrix) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(logoutOnRemove, { logoutOnRemove = it })
+                        Text("Also sign out this device on server")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmRemove = false
+                scope.launch {
+                    if (acc.isMatrix && logoutOnRemove) {
+                        matrixSession?.logoutDevice(false)
+                    }
+                    vm.deleteAccount(acc)
+                    onBack()
+                }
+            }) { Text("Remove") }
+        },
+        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun SwitchListItem(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    PanelListItem(
+        headlineContent = { Text(title, style = MaterialTheme.typography.titleMedium) },
+        supportingContent = { Text(subtitle) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = onCheckedChange) }
+    )
+}
+
+@Composable
+internal fun MatrixKeyBackupFileDialog(
+    isExport: Boolean,
+    session: org.ward.android.matrix.MatrixSession,
+    onDone: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var passphrase by remember { mutableStateOf("") }
+    var path by remember {
+        mutableStateOf(File(context.filesDir, "matrix-keys-backup.txt").absolutePath)
+    }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isExport) "Export Matrix room keys" else "Import Matrix room keys") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(path, { path = it }, label = { Text("Backup file path") }, singleLine = true)
+                OutlinedTextField(passphrase, { passphrase = it }, label = { Text("Backup passphrase") },
+                    visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = passphrase.isNotBlank() && path.isNotBlank() && !busy, onClick = {
+                busy = true
+                scope.launch {
+                    if (isExport) {
+                        session.exportRoomKeys(passphrase, path.trim())
+                            .onSuccess { onDone("Exported Matrix room keys to $path") }
+                            .onFailure { busy = false; error = it.message ?: "Export failed" }
+                    } else {
+                        session.importRoomKeys(passphrase, path.trim())
+                            .onSuccess { count -> onDone("Imported $count Matrix room keys") }
+                            .onFailure { busy = false; error = it.message ?: "Import failed" }
+                    }
+                }
+            }) { Text(if (busy) "Working…" else if (isExport) "Export" else "Import") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun MatrixActiveSessionsDialog(
+    acc: AccountEntity,
+    session: org.ward.android.matrix.MatrixSession,
+    onMessage: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var devices by remember { mutableStateOf<List<com.google.gson.JsonObject>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var passwordPromptFor by remember { mutableStateOf<String?>(null) }
+    var password by remember { mutableStateOf("") }
+
+    suspend fun load() {
+        loading = true
+        session.listOwnDevices().onSuccess { devices = it }
+        loading = false
+    }
+    LaunchedEffect(acc.id) { load() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Active Matrix sessions") },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp)) {
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                LazyColumn {
+                    items(devices.size) { idx ->
+                        val d = devices[idx]
+                        val devId = d.get("device_id")?.asString ?: return@items
+                        val dName = d.get("display_name")?.asString?.takeIf { it.isNotBlank() } ?: devId
+                        val isCurrent = devId == acc.matrixDeviceId
+                        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(dName + if (isCurrent) " (this device)" else "", fontWeight = FontWeight.Medium)
+                                Text(devId, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (!isCurrent) {
+                                IconButton(onClick = { passwordPromptFor = devId }) {
+                                    Icon(Icons.AutoMirrored.Filled.Logout, "Sign out", tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+
+    passwordPromptFor?.let { targetDevId ->
+        AlertDialog(
+            onDismissRequest = { passwordPromptFor = null },
+            title = { Text("Sign out $targetDevId?") },
+            text = {
+                OutlinedTextField(password, { password = it }, label = { Text("Account password (UIAA)") },
+                    visualTransformation = PasswordVisualTransformation(), singleLine = true)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val pw = password
+                    password = ""
+                    passwordPromptFor = null
+                    scope.launch {
+                        session.deleteDevices(listOf(targetDevId), pw)
+                            .onSuccess { onMessage("Signed out $targetDevId"); load() }
+                            .onFailure { onMessage("Sign out failed: ${it.message}") }
+                    }
+                }) { Text("Sign out", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { passwordPromptFor = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun MatrixIgnoredUsersDialog(
+    session: org.ward.android.matrix.MatrixSession,
+    onMessage: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var ignored by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var newUser by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        session.getIgnoredUsers().onSuccess { ignored = it }
+        loading = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Ignored Matrix users") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(newUser, { newUser = it }, label = { Text("@user:server") },
+                        singleLine = true, modifier = Modifier.weight(1f))
+                    Button(enabled = newUser.startsWith("@") && ':' in newUser, onClick = {
+                        val updated = (ignored + newUser.trim()).distinct()
+                        newUser = ""
+                        scope.launch {
+                            session.setIgnoredUsers(updated)
+                                .onSuccess { ignored = updated; onMessage("Updated ignored users") }
+                                .onFailure { onMessage("Failed: ${it.message}") }
+                        }
+                    }) { Text("Ignore") }
+                }
+                LazyColumn(Modifier.heightIn(max = 220.dp)) {
+                    items(ignored) { uid ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(uid, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            IconButton(onClick = {
+                                val updated = ignored - uid
+                                scope.launch {
+                                    session.setIgnoredUsers(updated)
+                                        .onSuccess { ignored = updated; onMessage("Unignored $uid") }
+                                        .onFailure { onMessage("Failed: ${it.message}") }
+                                }
+                            }) { Icon(Icons.Filled.Close, "Unignore") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1508,7 +2167,7 @@ fun AboutPage(onBack: () -> Unit, onDonate: () -> Unit = {}) {
             Text("Ward", style = MaterialTheme.typography.headlineMedium)
             Text("${BuildConfig.VERSION_NAME} for Android", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(18.dp))
-            Text("Private messaging on the open XMPP network, encrypted by default with OMEMO. Markdown messages, groups, calls, files, and a native server administration console for Prosody and ejabberd.",
+            Text("Private messaging on the open XMPP and Matrix networks, end-to-end encrypted by default. Markdown messages, groups and spaces, calls, files, and native server administration consoles for Prosody, ejabberd, Synapse, and Continuwuity.",
                 style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 28.dp))
             Spacer(Modifier.height(22.dp))
             SettingsGroup {
@@ -1551,4 +2210,128 @@ fun AboutPage(onBack: () -> Unit, onDonate: () -> Unit = {}) {
         }
     }
     found?.let { info -> UpdateAvailableDialog(info) { found = null } }
+}
+
+@Composable
+private fun MatrixPushRulesDialog(
+    session: org.ward.android.matrix.MatrixSession,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var keyword by remember { mutableStateOf("") }
+    var highlight by remember { mutableStateOf(true) }
+    var rulesSummary by remember { mutableStateOf("Loading push rules…") }
+    var status by remember { mutableStateOf("") }
+
+    fun reload() {
+        scope.launch {
+            session.getPushRules().onSuccess { obj ->
+                val global = obj.getAsJsonObject("global")
+                val content = global?.getAsJsonArray("content")?.mapNotNull { it.asJsonObject.get("pattern")?.asString } ?: emptyList()
+                rulesSummary = if (content.isEmpty()) "No custom keyword rules." else "Keywords: ${content.joinToString(", ")}"
+            }.onFailure { rulesSummary = it.message ?: "Failed to load push rules" }
+        }
+    }
+    LaunchedEffect(Unit) { reload() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Matrix Push Rules") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(rulesSummary, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(keyword, { keyword = it }, label = { Text("Keyword") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = highlight, onCheckedChange = { highlight = it })
+                    Text("Highlight message")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = keyword.isNotBlank(), onClick = {
+                        scope.launch {
+                            session.setKeywordPushRule(keyword.trim(), notify = true, highlight = highlight)
+                                .onSuccess { status = "Added '${keyword.trim()}'"; keyword = ""; reload() }
+                                .onFailure { status = it.message ?: "Failed" }
+                        }
+                    }) { Text("Add") }
+                    OutlinedButton(enabled = keyword.isNotBlank(), onClick = {
+                        scope.launch {
+                            session.deleteKeywordPushRule(keyword.trim())
+                                .onSuccess { status = "Removed '${keyword.trim()}'"; keyword = ""; reload() }
+                                .onFailure { status = it.message ?: "Failed" }
+                        }
+                    }) { Text("Remove") }
+                }
+                if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelSmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
+private fun Matrix3pidsDialog(
+    session: org.ward.android.matrix.MatrixSession,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var threepids by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var email by remember { mutableStateOf("") }
+    var sid by remember { mutableStateOf("") }
+    val clientSecret = remember { java.util.UUID.randomUUID().toString() }
+    var status by remember { mutableStateOf("") }
+
+    fun reload() {
+        scope.launch {
+            session.list3pids().onSuccess { list ->
+                threepids = list.map { (it.get("medium")?.asString ?: "") to (it.get("address")?.asString ?: "") }
+            }.onFailure { status = it.message ?: "Failed to load 3PIDs" }
+        }
+    }
+    LaunchedEffect(Unit) { reload() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Email Addresses (3PIDs)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (threepids.isEmpty()) {
+                    Text("No 3PIDs bound.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    threepids.forEach { (medium, addr) ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("$medium: $addr", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = {
+                                scope.launch {
+                                    session.delete3pid(medium, addr)
+                                        .onSuccess { status = "Removed $addr"; reload() }
+                                        .onFailure { status = it.message ?: "Failed" }
+                                }
+                            }) { Text("Remove") }
+                        }
+                    }
+                }
+                OutlinedTextField(email, { email = it }, label = { Text("Add email address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = email.contains("@"), onClick = {
+                        scope.launch {
+                            session.requestEmailToken(clientSecret, email.trim())
+                                .onSuccess { newSid -> sid = newSid; status = "Verification email sent. Click the link, then tap Bind." }
+                                .onFailure { status = it.message ?: "Failed" }
+                        }
+                    }) { Text("Send Email") }
+                    if (sid.isNotBlank()) {
+                        OutlinedButton(onClick = {
+                            scope.launch {
+                                session.add3pid(clientSecret, sid)
+                                    .onSuccess { status = "Email bound!"; sid = ""; email = ""; reload() }
+                                    .onFailure { status = it.message ?: "Verification pending or failed" }
+                            }
+                        }) { Text("Bind") }
+                    }
+                }
+                if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelSmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
 }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Announcement
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -41,8 +42,12 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import org.ward.android.ConnectionState
 import org.ward.android.data.AccountEntity
+import org.ward.android.matrix.MatrixBridge
+import org.ward.android.matrix.MatrixSession
 import org.ward.android.util.AppLockStore
 import org.ward.android.xmpp.AdminCommand
 import org.ward.android.xmpp.AdminField
@@ -51,9 +56,24 @@ import org.ward.android.xmpp.AdminNodes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long, ConnectionState>, pad: PaddingValues, onBack: () -> Unit = {}, onSwipeBack: (() -> Unit)? = null) {
+fun ServerTab(
+    vm: AppViewModel,
+    accounts: List<AccountEntity>,
+    states: Map<Long, ConnectionState>,
+    pad: PaddingValues,
+    initialAccountId: Long? = null,
+    onBack: () -> Unit = {},
+    onSwipeBack: (() -> Unit)? = null
+) {
     val commands by vm.core.adminCommands.collectAsState()
-    var accountId by remember { mutableStateOf(accounts.firstOrNull()?.id ?: 0L) }
+    var accountId by remember(initialAccountId, accounts.map { it.id }) {
+        mutableStateOf(
+            initialAccountId?.takeIf { id -> accounts.any { it.id == id } }
+                ?: accounts.firstOrNull { it.isAdmin || it.isMatrix }?.id
+                ?: accounts.firstOrNull()?.id
+                ?: 0L
+        )
+    }
     var stats by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var users by remember { mutableStateOf<Pair<List<String>, String>>(emptyList<String>() to "") }
     var loading by remember { mutableStateOf(false) }
@@ -66,9 +86,12 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val acc = accounts.firstOrNull { it.id == accountId }
-    val session = vm.core.session(accountId)
+    val session = vm.core.xmppSession(accountId)
+    val matrixSession = vm.core.matrixSession(accountId)
+    val showProtocolBadges = accounts.any { it.isMatrix } && accounts.any { !it.isMatrix }
     val list = commands[accountId] ?: emptyList()
     suspend fun load() {
+        if (acc?.isMatrix == true) return
         val svc = session?.admin ?: return
         loading = true; error = ""
         try {
@@ -92,8 +115,9 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     accounts.forEach { a ->
+                        val badge = if (showProtocolBadges) if (a.isMatrix) " · Matrix" else " · XMPP" else ""
                         FilterChip(selected = a.id == accountId, onClick = { accountId = a.id },
-                            label = { Text(a.domain) })
+                            label = { Text("${a.domain}$badge") })
                     }
                 }
             }
@@ -103,12 +127,13 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
                 Column(Modifier.weight(1f).padding(start = 10.dp)) {
                     Text(acc?.domain ?: "Server", style = MaterialTheme.typography.headlineSmall,
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                    Text("Administration", style = MaterialTheme.typography.bodyMedium,
+                    Text(if (acc?.isMatrix == true) "Matrix Administration" else "Administration",
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 ServerActionButton(Icons.Filled.Refresh, "Refresh", enabled = !loading) { refresh++ }
-                ServerActionButton(Icons.Filled.Dns, "Service discovery") { disco = true }
-                ServerActionButton(Icons.Filled.Code, "XML console") { xml = true }
+                ServerActionButton(Icons.Filled.Dns, if (acc?.isMatrix == true) "Server discovery" else "Service discovery") { disco = true }
+                ServerActionButton(Icons.Filled.Code, "Protocol console") { xml = true }
             }
 
             if (states[accountId]?.state != "online") {
@@ -124,6 +149,11 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
                         if (acc != null) Button(onClick = { vm.connect(acc) }) { Text("Connect") }
                     }
                 }
+                return@Column
+            }
+
+            if (acc?.isMatrix == true && matrixSession != null) {
+                MatrixServerAdminContent(acc, matrixSession, refresh)
                 return@Column
             }
 
@@ -258,12 +288,20 @@ fun ServerTab(vm: AppViewModel, accounts: List<AccountEntity>, states: Map<Long,
         when {
             xml -> key("xml") {
                 SwipeBack(onBack = { xml = false }, enterFromRight = true) {
-                    XmlConsolePage(vm, onBack = { xml = false })
+                    if (acc?.isMatrix == true && matrixSession != null) {
+                        MatrixProtocolConsolePage(acc, matrixSession, onBack = { xml = false })
+                    } else {
+                        XmlConsolePage(vm, onBack = { xml = false })
+                    }
                 }
             }
             disco -> key("disco") {
                 SwipeBack(onBack = { disco = false }, enterFromRight = true) {
-                    DiscoPage(vm, onBack = { disco = false })
+                    if (acc?.isMatrix == true) {
+                        MatrixDiscoPage(acc, matrixSession, onBack = { disco = false })
+                    } else {
+                        DiscoPage(vm, onBack = { disco = false })
+                    }
                 }
             }
             activeCommand != null -> key(activeCommand) {
@@ -339,7 +377,7 @@ fun AdminCommandScreen(vm: AppViewModel, accountId: Long, command: AdminCommand,
     var busy by remember { mutableStateOf(false) }
     var values by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     val scope = rememberCoroutineScope()
-    val svc = vm.core.session(accountId)?.admin
+    val svc = vm.core.xmppSession(accountId)?.admin
     fun apply(s: AdminStep) {
         step = s
         values = s.fields.associate { it.varName to it.values }
@@ -567,7 +605,9 @@ fun XmlConsolePage(vm: AppViewModel, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val filteredLog = remember(log, frozen, paused, accountId) {
-        (if (paused) frozen else log).filter { it.accountId == accountId }
+        (if (paused) frozen else log)
+            .filter { it.accountId == accountId }
+            .distinctBy { if (it.id != 0L) it.id else System.identityHashCode(it).toLong() }
     }
     val saveLog = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         AppLockStore.endExternalActivity()
@@ -595,7 +635,9 @@ fun XmlConsolePage(vm: AppViewModel, onBack: () -> Unit) {
             runCatching { listState.scrollToItem(filteredLog.lastIndex) }
         }
     }
-    Scaffold(containerColor = MaterialTheme.colorScheme.background, topBar = { TopAppBar(title = { Text("XML console", style = MaterialTheme.typography.headlineSmall) }, navigationIcon = { WardBackButton(onBack) },
+    val selectedAcc = accounts.firstOrNull { it.id == accountId }
+    val isMatrixAcc = selectedAcc?.isMatrix == true
+    Scaffold(containerColor = MaterialTheme.colorScheme.background, topBar = { TopAppBar(title = { Text("Protocol console", style = MaterialTheme.typography.headlineSmall) }, navigationIcon = { WardBackButton(onBack) },
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = MaterialTheme.colorScheme.background,
             scrolledContainerColor = MaterialTheme.colorScheme.background),
@@ -646,13 +688,34 @@ fun XmlConsolePage(vm: AppViewModel, onBack: () -> Unit) {
             }
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                    OutlinedTextField(text, { text = it }, label = { Text("Raw stanza XML") }, minLines = 2, maxLines = 5,
+                    OutlinedTextField(
+                        text,
+                        { text = it },
+                        label = {
+                            Text(if (isMatrixAcc) "Matrix event (!roomId:server event.type {\"key\":\"val\"})" else "Raw stanza XML")
+                        },
+                        minLines = 2,
+                        maxLines = 5,
                         modifier = Modifier.fillMaxWidth(),
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    )
                     Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(onClick = {
-                            error = if (vm.core.sendRawXml(accountId, text)) "" else "Could not send the stanza"
-                            text = ""
+                            if (isMatrixAcc) {
+                                val parts = text.trim().split(Regex("\\s+"), limit = 3)
+                                val ms = vm.matrixSession(accountId)
+                                if (ms == null || parts.size < 3 || !parts[0].startsWith("!")) {
+                                    error = "Format: !roomId:server m.room.message {\"msgtype\":\"m.text\",\"body\":\"hi\"}"
+                                } else {
+                                    error = ""
+                                    ms.sendTimelineRoomEvent(parts[0], parts[1], parts[2])
+                                    vm.core.addXmlLog(accountId, false, "${parts[1]} -> ${parts[0]}: ${parts[2]}")
+                                    text = ""
+                                }
+                            } else {
+                                error = if (vm.core.sendRawXml(accountId, text)) "" else "Could not send the stanza"
+                                if (error.isBlank()) text = ""
+                            }
                         }) { Text("Send") }
                         if (error.isNotBlank()) {
                             Text(error, color = MaterialTheme.colorScheme.error,
@@ -672,15 +735,35 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
     BackHandler { onBack() }
     val accounts by vm.accounts.collectAsState()
     var accountId by remember { mutableStateOf(accounts.firstOrNull()?.id ?: 0L) }
-    var jid by remember { mutableStateOf(accounts.firstOrNull()?.domain ?: "") }
+    val selectedAcc = accounts.firstOrNull { it.id == accountId }
+    val isMatrixAcc = selectedAcc?.isMatrix == true
+    var jid by remember(accountId) { mutableStateOf(selectedAcc?.domain ?: "") }
     var info by remember { mutableStateOf<org.jivesoftware.smackx.disco.packet.DiscoverInfo?>(null) }
     var items by remember { mutableStateOf<org.jivesoftware.smackx.disco.packet.DiscoverItems?>(null) }
+    var matrixDiscovery by remember { mutableStateOf<org.ward.android.matrix.MatrixServerDiscovery?>(null) }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun query() {
-        val s = vm.core.session(accountId) ?: return
-        busy = true; error = ""
+        if (isMatrixAcc) {
+            busy = true; error = ""; info = null; items = null
+            scope.launch {
+                try {
+                    val disc = withContext(Dispatchers.IO) {
+                        org.ward.android.matrix.MatrixAuth.discoverServer(jid.ifBlank { selectedAcc?.jid ?: "matrix.org" })
+                    }
+                    matrixDiscovery = disc
+                    if (!disc.error.isNullOrBlank()) error = disc.error
+                } catch (e: Exception) {
+                    error = e.message ?: "Could not discover Matrix server"
+                } finally {
+                    busy = false
+                }
+            }
+            return
+        }
+        val s = vm.core.xmppSession(accountId) ?: return
+        busy = true; error = ""; matrixDiscovery = null
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { info = s.discoverInfo(jid); items = s.discoverItems(jid) }
@@ -688,7 +771,7 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
             finally { busy = false }
         }
     }
-    LaunchedEffect(Unit) { query() }
+    LaunchedEffect(accountId) { query() }
     Scaffold(containerColor = MaterialTheme.colorScheme.background, topBar = {
         TopAppBar(title = { Text("Service discovery", style = MaterialTheme.typography.headlineSmall) },
             navigationIcon = { WardBackButton(onBack) },
@@ -698,10 +781,24 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
     }) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())
             .navigationBarsPadding().padding(bottom = 30.dp)) {
+            if (accounts.size > 1) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    accounts.forEach { a ->
+                        FilterChip(
+                            selected = accountId == a.id,
+                            onClick = { accountId = a.id },
+                            label = { Text("${a.domain} · ${if (a.isMatrix) "Matrix" else "XMPP"}") }
+                        )
+                    }
+                }
+            }
             SettingsSectionLabel("Query")
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    OutlinedTextField(jid, { jid = it }, label = { Text("Address") },
+                    OutlinedTextField(jid, { jid = it }, label = { Text(if (isMatrixAcc) "Matrix domain or ID" else "Address") },
                         modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
                     Spacer(Modifier.height(10.dp))
@@ -709,6 +806,37 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
                 }
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+            matrixDiscovery?.let { md ->
+                SettingsSectionLabel("Matrix Homeserver Discovery")
+                SettingsGroup {
+                    PanelListItem(
+                        headlineContent = { Text("Homeserver URL", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text(md.homeserverUrl) },
+                        leadingContent = { SettingsIconTile(Icons.Filled.Dns, WardIconColors.blue) }
+                    )
+                    SettingsDivider()
+                    PanelListItem(
+                        headlineContent = { Text("Authentication Flows", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = {
+                            val flows = buildList {
+                                if (md.supportsPassword) add("Password")
+                                if (md.supportsOidc) add("OIDC / MAS")
+                                if (md.supportsSso) add("SSO")
+                            }.ifEmpty { listOf("Standard Matrix CS Auth") }
+                            Text(flows.joinToString(" · "))
+                        },
+                        leadingContent = { SettingsIconTile(Icons.Filled.VerifiedUser, WardIconColors.green) }
+                    )
+                    if (md.rtcFociUrls.isNotEmpty()) {
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text("MatrixRTC LiveKit Foci", style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text(md.rtcFociUrls.joinToString("\n")) },
+                            leadingContent = { SettingsIconTile(Icons.Filled.PhoneInTalk, WardIconColors.teal) }
+                        )
+                    }
+                }
+            }
             if (error.isNotBlank()) {
                 SettingsGroup {
                     PanelListItem(
@@ -780,6 +908,738 @@ fun DiscoPage(vm: AppViewModel, onBack: () -> Unit) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MatrixServerAdminContent(
+    acc: AccountEntity,
+    session: MatrixSession,
+    refresh: Int
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var caps by remember { mutableStateOf<JsonObject?>(null) }
+    var tokens by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var users by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var userSearch by remember { mutableStateOf("") }
+    var rooms by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var roomSearch by remember { mutableStateOf("") }
+    var fedDestinations by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+
+    // Dialog / sheet states
+    var showCreateToken by remember { mutableStateOf(false) }
+    var selectedUser by remember { mutableStateOf<JsonObject?>(null) }
+    var whoisUserText by remember { mutableStateOf("") }
+    var showUpsertUser by remember { mutableStateOf(false) }
+    var showWhoisLookup by remember { mutableStateOf(false) }
+    var selectedRoom by remember { mutableStateOf<JsonObject?>(null) }
+    var showServerNotice by remember { mutableStateOf(false) }
+    var showPurgeMedia by remember { mutableStateOf(false) }
+    var showFedSheet by remember { mutableStateOf(false) }
+    var adminRoomInput by remember { mutableStateOf("") }
+    var adminCmdInput by remember { mutableStateOf("") }
+    var adminCmdOutput by remember { mutableStateOf("") }
+    var statusBanner by remember { mutableStateOf("") }
+
+    suspend fun loadAll() {
+        loading = true
+        error = ""
+        val capRes = session.adminCall { MatrixBridge.adminDetectCapabilities(it) }
+        capRes.onSuccess { c ->
+            caps = c
+            val roomId = c.get("admin_room_id")?.asString.orEmpty()
+            if (roomId.isNotBlank() && adminRoomInput.isBlank()) adminRoomInput = roomId
+            val isSynapse = c.get("synapse_admin")?.asBoolean ?: false
+            if (isSynapse) {
+                session.adminCall { MatrixBridge.adminListRegistrationTokens(it, false) }
+                    .onSuccess { tokens = it.getAsJsonArray("registration_tokens")?.map { e -> e.asJsonObject } ?: emptyList() }
+                session.adminCall { MatrixBridge.adminListUsers(it, userSearch, 25, "") }
+                    .onSuccess { users = it.getAsJsonArray("users")?.map { e -> e.asJsonObject } ?: emptyList() }
+                session.adminCall { MatrixBridge.adminListRooms(it, roomSearch, 25, "") }
+                    .onSuccess { rooms = it.getAsJsonArray("rooms")?.map { e -> e.asJsonObject } ?: emptyList() }
+            }
+        }.onFailure {
+            error = it.message ?: "Could not inspect Matrix server capabilities"
+        }
+        loading = false
+    }
+
+    LaunchedEffect(acc.id, refresh) { loadAll() }
+
+    if (loading) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
+    }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 4.dp, bottom = 34.dp)) {
+        if (error.isNotBlank()) {
+            item {
+                SettingsGroup {
+                    PanelListItem(
+                        headlineContent = { Text("Could not load Matrix administration", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text(error) },
+                        leadingContent = { SettingsIconTile(Icons.Filled.ErrorOutline, WardIconColors.red) }
+                    )
+                }
+            }
+        }
+        if (statusBanner.isNotBlank()) {
+            item {
+                SettingsGroup {
+                    PanelListItem(
+                        headlineContent = { Text(statusBanner, style = MaterialTheme.typography.bodyMedium) },
+                        leadingContent = { SettingsIconTile(Icons.Filled.CheckCircle, WardIconColors.green) },
+                        trailingContent = {
+                            IconButton(onClick = { statusBanner = "" }) { Icon(Icons.Filled.Close, "Dismiss") }
+                        }
+                    )
+                }
+            }
+        }
+
+        val c = caps
+        val isSynapse = c?.get("synapse_admin")?.asBoolean ?: false
+        val serverVersion = c?.get("server_version")?.asString.orEmpty()
+        val versions = c?.getAsJsonArray("versions")?.mapNotNull { it.asString } ?: emptyList()
+        val capabilitiesObj = c?.getAsJsonObject("capabilities")
+
+        // 1. Server Version & Capabilities (Synapse + CS API fallback)
+        item { SettingsSectionLabel("Overview", "Homeserver version, CS API versions, and capabilities") }
+        item {
+            SettingsGroup {
+                PanelListItem(
+                    headlineContent = { Text("Homeserver", style = MaterialTheme.typography.titleMedium) },
+                    supportingContent = { Text(acc.homeserverUrl.ifBlank { acc.domain }) },
+                    leadingContent = { SettingsIconTile(Icons.Filled.Dns, WardIconColors.blue) }
+                )
+                if (serverVersion.isNotBlank()) {
+                    SettingsDivider()
+                    PanelListItem(
+                        headlineContent = { Text("Server version", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text(serverVersion) },
+                        leadingContent = { SettingsIconTile(Icons.Filled.Info, WardIconColors.teal) }
+                    )
+                }
+                if (versions.isNotEmpty()) {
+                    SettingsDivider()
+                    PanelListItem(
+                        headlineContent = { Text("Matrix spec versions", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = { Text(versions.joinToString(", ")) },
+                        leadingContent = { SettingsIconTile(Icons.Filled.Verified, WardIconColors.purple) }
+                    )
+                }
+                if (capabilitiesObj != null && capabilitiesObj.size() > 0) {
+                    SettingsDivider()
+                    PanelListItem(
+                        headlineContent = { Text("Server capabilities", style = MaterialTheme.typography.titleMedium) },
+                        supportingContent = {
+                            Text(capabilitiesObj.entrySet().joinToString("\n") { "${it.key}: ${it.value}" })
+                        },
+                        leadingContent = { SettingsIconTile(Icons.Filled.Tune, WardIconColors.orange) }
+                    )
+                }
+            }
+        }
+
+        // 2. Synapse Admin API Sections
+        if (isSynapse) {
+            item { SettingsSectionLabel("Registration tokens", "Create and revoke Synapse registration invite tokens") }
+            item {
+                SettingsGroup {
+                    ActionRow(Icons.Filled.ConfirmationNumber, "Create registration token",
+                        "Generate a single-use or multi-use signup token",
+                        iconColor = WardIconColors.green) { showCreateToken = true }
+                    tokens.forEach { tok ->
+                        val tokenStr = tok.get("token")?.asString ?: return@forEach
+                        val uses = tok.get("completed")?.asInt ?: 0
+                        val maxUses = tok.get("uses_allowed")?.takeIf { !it.isJsonNull }?.asInt
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text(tokenStr, fontFamily = FontFamily.Monospace) },
+                            supportingContent = { Text("Uses: $uses" + (maxUses?.let { " / $it" } ?: " (unlimited)")) },
+                            leadingContent = { SettingsIconTile(Icons.Filled.VpnKey, WardIconColors.blue) },
+                            trailingContent = {
+                                Row {
+                                    IconButton(onClick = {
+                                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Registration Token", tokenStr))
+                                        statusBanner = "Copied token $tokenStr"
+                                    }) { Icon(Icons.Filled.ContentCopy, "Copy") }
+                                    IconButton(onClick = {
+                                        scope.launch {
+                                            session.adminCall { MatrixBridge.adminDeleteRegistrationToken(it, tokenStr) }
+                                                .onSuccess {
+                                                    statusBanner = "Deleted token $tokenStr"
+                                                    loadAll()
+                                                }.onFailure { error = it.message ?: "Delete failed" }
+                                        }
+                                    }) { Icon(Icons.Filled.Delete, "Revoke", tint = MaterialTheme.colorScheme.error) }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            item { SettingsSectionLabel("Users", "Search, inspect, reset password, or deactivate users") }
+            item {
+                SettingsGroup {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = userSearch,
+                            onValueChange = { userSearch = it },
+                            placeholder = { Text("Search users…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = {
+                            scope.launch {
+                                session.adminCall { MatrixBridge.adminListUsers(it, userSearch, 25, "") }
+                                    .onSuccess { users = it.getAsJsonArray("users")?.map { e -> e.asJsonObject } ?: emptyList() }
+                                    .onFailure { error = it.message ?: "User search failed" }
+                            }
+                        }) { Text("Search") }
+                    }
+                    SettingsDivider()
+                    ActionRow(Icons.Filled.PersonAdd, "Create or update user",
+                        "Provision a local user or grant admin privileges",
+                        iconColor = WardIconColors.green) { showUpsertUser = true }
+                    users.forEach { u ->
+                        val uid = u.get("name")?.asString ?: return@forEach
+                        val dname = u.get("displayname")?.asString?.takeIf { it.isNotBlank() } ?: uid
+                        val isDeactivated = u.get("deactivated")?.asBoolean ?: false
+                        val isAdminUser = u.get("admin")?.asBoolean ?: false
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text(dname, style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = {
+                                Text(uid + (if (isAdminUser) " · Admin" else "") + (if (isDeactivated) " · Deactivated" else ""))
+                            },
+                            leadingContent = { SettingsIconTile(Icons.Filled.Person, if (isAdminUser) WardIconColors.purple else WardIconColors.teal) },
+                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
+                            modifier = Modifier.clickable {
+                                selectedUser = u
+                                whoisUserText = ""
+                                scope.launch {
+                                    session.adminCall { MatrixBridge.adminWhoisUser(it, uid) }
+                                        .onSuccess { whoisUserText = Gson().toJson(it) }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            item { SettingsSectionLabel("Rooms", "Search rooms, grant room admin, or delete rooms") }
+            item {
+                SettingsGroup {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = roomSearch,
+                            onValueChange = { roomSearch = it },
+                            placeholder = { Text("Search rooms…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = {
+                            scope.launch {
+                                session.adminCall { MatrixBridge.adminListRooms(it, roomSearch, 25, "") }
+                                    .onSuccess { rooms = it.getAsJsonArray("rooms")?.map { e -> e.asJsonObject } ?: emptyList() }
+                                    .onFailure { error = it.message ?: "Room search failed" }
+                            }
+                        }) { Text("Search") }
+                    }
+                    rooms.forEach { r ->
+                        val rid = r.get("room_id")?.asString ?: return@forEach
+                        val rname = r.get("name")?.asString?.takeIf { it.isNotBlank() } ?: rid
+                        val joined = r.get("joined_members")?.asInt ?: 0
+                        SettingsDivider()
+                        PanelListItem(
+                            headlineContent = { Text(rname, style = MaterialTheme.typography.titleMedium) },
+                            supportingContent = { Text("$rid · $joined members") },
+                            leadingContent = { SettingsIconTile(Icons.Filled.Forum, WardIconColors.blue) },
+                            trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
+                            modifier = Modifier.clickable { selectedRoom = r }
+                        )
+                    }
+                }
+            }
+
+            item { SettingsSectionLabel("Maintenance & Federation") }
+            item {
+                SettingsGroup {
+                    ActionRow(Icons.AutoMirrored.Filled.Announcement, "Send server notice",
+                        "Deliver an official notice to a user on this homeserver",
+                        iconColor = WardIconColors.blue) { showServerNotice = true }
+                    SettingsDivider()
+                    ActionRow(Icons.Filled.CleaningServices, "Purge remote media cache",
+                        "Delete cached remote media older than N days",
+                        iconColor = WardIconColors.orange) { showPurgeMedia = true }
+                    SettingsDivider()
+                    ActionRow(Icons.Filled.Public, "Federation destinations",
+                        "Inspect remote homeserver federation status and retry timings",
+                        iconColor = WardIconColors.teal) {
+                        scope.launch {
+                            session.adminCall { MatrixBridge.adminListFederationDestinations(it, 50, "") }
+                                .onSuccess {
+                                    fedDestinations = it.getAsJsonArray("destinations")?.map { e -> e.asJsonObject } ?: emptyList()
+                                    showFedSheet = true
+                                }
+                                .onFailure { error = it.message ?: "Could not load federation destinations" }
+                        }
+                    }
+                }
+            }
+        } else {
+            // CS API fallback: /whois lookup
+            item { SettingsSectionLabel("Client-Server Admin", "Standard CS API admin tools") }
+            item {
+                SettingsGroup {
+                    ActionRow(Icons.Filled.PersonSearch, "Whois user lookup",
+                        "Inspect active sessions and IP addresses via /_matrix/client/v3/admin/whois",
+                        iconColor = WardIconColors.blue) { showWhoisLookup = true }
+                }
+            }
+        }
+
+        // 3. Conduwuit / Tuwunel #admins: Room Commands
+        item { SettingsSectionLabel("Admin Room (#admins:)", "Conduwuit / Tuwunel / Conduit admin room commands") }
+        item {
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = adminRoomInput,
+                        onValueChange = { adminRoomInput = it },
+                        label = { Text("Admin room ID or #admins:${acc.domain}") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("--help", "server uptime", "users list-users", "rooms list-rooms", "registration-tokens list").forEach { quick ->
+                            AssistChip(
+                                onClick = {
+                                    adminCmdInput = quick
+                                    if (adminRoomInput.isNotBlank()) {
+                                        scope.launch {
+                                            session.adminCall { MatrixBridge.adminSendRoomCommand(it, adminRoomInput.trim(), quick) }
+                                                .onSuccess { adminCmdOutput = it.get("response")?.asString ?: Gson().toJson(it) }
+                                                .onFailure { adminCmdOutput = "Error: ${it.message}" }
+                                        }
+                                    }
+                                },
+                                label = { Text(quick) }
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = adminCmdInput,
+                            onValueChange = { adminCmdInput = it },
+                            label = { Text("!admin command") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(enabled = adminRoomInput.isNotBlank() && adminCmdInput.isNotBlank(), onClick = {
+                            scope.launch {
+                                session.adminCall { MatrixBridge.adminSendRoomCommand(it, adminRoomInput.trim(), adminCmdInput.trim()) }
+                                    .onSuccess { adminCmdOutput = it.get("response")?.asString ?: Gson().toJson(it) }
+                                    .onFailure { adminCmdOutput = "Error: ${it.message}" }
+                            }
+                        }) { Text("Run") }
+                    }
+                    if (adminCmdOutput.isNotBlank()) {
+                        Surface(color = wardPanelColor(), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            SelectionContainer {
+                                Text(adminCmdOutput, fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                                    modifier = Modifier.padding(10.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Create Registration Token Dialog
+    if (showCreateToken) {
+        var usesAllowed by remember { mutableStateOf("1") }
+        var validDays by remember { mutableStateOf("7") }
+        AlertDialog(
+            onDismissRequest = { showCreateToken = false },
+            title = { Text("Create registration token") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(usesAllowed, { usesAllowed = it }, label = { Text("Uses allowed (blank = unlimited)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(validDays, { validDays = it }, label = { Text("Expires in days (blank = never)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCreateToken = false
+                    scope.launch {
+                        val req = mutableMapOf<String, Any>()
+                        usesAllowed.toIntOrNull()?.let { req["uses_allowed"] = it }
+                        validDays.toLongOrNull()?.let { req["expiry_time"] = System.currentTimeMillis() + it * 86_400_000L }
+                        session.adminCall { MatrixBridge.adminCreateRegistrationToken(it, Gson().toJson(req)) }
+                            .onSuccess {
+                                statusBanner = "Created token: ${it.get("token")?.asString.orEmpty()}"
+                                loadAll()
+                            }
+                            .onFailure { error = it.message ?: "Failed to create token" }
+                    }
+                }) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { showCreateToken = false }) { Text("Cancel") } }
+        )
+    }
+
+    // Manage User Dialog
+    selectedUser?.let { u ->
+        val uid = u.get("name")?.asString.orEmpty()
+        var newPw by remember { mutableStateOf("") }
+        var eraseMedia by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { selectedUser = null },
+            title = { Text(uid) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (whoisUserText.isNotBlank()) {
+                        Text("Whois:", style = MaterialTheme.typography.labelMedium)
+                        Text(whoisUserText, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    }
+                    OutlinedTextField(newPw, { newPw = it }, label = { Text("Reset password") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    Button(enabled = newPw.length >= 6, onClick = {
+                        scope.launch {
+                            session.adminCall { MatrixBridge.adminResetPassword(it, uid, newPw, true) }
+                                .onSuccess { statusBanner = "Password reset for $uid"; selectedUser = null }
+                                .onFailure { error = it.message ?: "Password reset failed" }
+                        }
+                    }) { Text("Set password") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(eraseMedia, { eraseMedia = it })
+                        Text("Erase user data on deactivate")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        session.adminCall { MatrixBridge.adminDeactivateUser(it, uid, eraseMedia) }
+                            .onSuccess { statusBanner = "Deactivated $uid"; selectedUser = null; loadAll() }
+                            .onFailure { error = it.message ?: "Deactivate failed" }
+                    }
+                }) { Text("Deactivate", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { selectedUser = null }) { Text("Close") } }
+        )
+    }
+
+    // Upsert User Dialog
+    if (showUpsertUser) {
+        var uid by remember { mutableStateOf("@newuser:${acc.domain}") }
+        var pw by remember { mutableStateOf("") }
+        var makeAdmin by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showUpsertUser = false },
+            title = { Text("Create or update user") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(uid, { uid = it }, label = { Text("User ID (@user:server)") }, singleLine = true)
+                    OutlinedTextField(pw, { pw = it }, label = { Text("Password (optional)") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(makeAdmin, { makeAdmin = it })
+                        Text("Server administrator")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showUpsertUser = false
+                    scope.launch {
+                        val req = mutableMapOf<String, Any>("admin" to makeAdmin)
+                        if (pw.isNotBlank()) req["password"] = pw
+                        session.adminCall { MatrixBridge.adminUpsertUser(it, uid.trim(), Gson().toJson(req)) }
+                            .onSuccess { statusBanner = "Updated $uid"; loadAll() }
+                            .onFailure { error = it.message ?: "User update failed" }
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showUpsertUser = false }) { Text("Cancel") } }
+        )
+    }
+
+    // CS API Whois Lookup Dialog
+    if (showWhoisLookup) {
+        var targetUid by remember { mutableStateOf(acc.jid) }
+        var whoisResult by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showWhoisLookup = false },
+            title = { Text("Whois user") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(targetUid, { targetUid = it }, label = { Text("@user:server") }, singleLine = true)
+                    if (whoisResult.isNotBlank()) {
+                        Text(whoisResult, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        session.adminCall { MatrixBridge.adminWhoisUser(it, targetUid.trim()) }
+                            .onSuccess { whoisResult = Gson().toJson(it) }
+                            .onFailure { whoisResult = "Error: ${it.message}" }
+                    }
+                }) { Text("Lookup") }
+            },
+            dismissButton = { TextButton(onClick = { showWhoisLookup = false }) { Text("Close") } }
+        )
+    }
+
+    // Manage Room Dialog
+    selectedRoom?.let { r ->
+        val rid = r.get("room_id")?.asString.orEmpty()
+        var purge by remember { mutableStateOf(true) }
+        var block by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { selectedRoom = null },
+            title = { Text(r.get("name")?.asString?.takeIf { it.isNotBlank() } ?: rid) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(rid, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                    Button(onClick = {
+                        scope.launch {
+                            session.adminCall { MatrixBridge.adminMakeRoomAdmin(it, rid, acc.jid) }
+                                .onSuccess { statusBanner = "Granted room admin in $rid"; selectedRoom = null }
+                                .onFailure { error = it.message ?: "Failed to grant room admin" }
+                        }
+                    }) { Text("Make me room admin") }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(purge, { purge = it }); Text("Purge room history") }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(block, { block = it }); Text("Block future joins") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        val req = mapOf("purge" to purge, "block" to block)
+                        session.adminCall { MatrixBridge.adminDeleteRoom(it, rid, Gson().toJson(req)) }
+                            .onSuccess { statusBanner = "Deleted room $rid"; selectedRoom = null; loadAll() }
+                            .onFailure { error = it.message ?: "Delete room failed" }
+                    }
+                }) { Text("Delete room", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { selectedRoom = null }) { Text("Close") } }
+        )
+    }
+
+    // Server Notice Dialog
+    if (showServerNotice) {
+        var targetUid by remember { mutableStateOf("") }
+        var body by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showServerNotice = false },
+            title = { Text("Send server notice") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(targetUid, { targetUid = it }, label = { Text("Target @user:${acc.domain}") }, singleLine = true)
+                    OutlinedTextField(body, { body = it }, label = { Text("Notice message") })
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = targetUid.isNotBlank() && body.isNotBlank(), onClick = {
+                    showServerNotice = false
+                    scope.launch {
+                        session.adminCall { MatrixBridge.adminSendServerNotice(it, targetUid.trim(), body.trim()) }
+                            .onSuccess { statusBanner = "Sent server notice to $targetUid" }
+                            .onFailure { error = it.message ?: "Failed to send server notice" }
+                    }
+                }) { Text("Send") }
+            },
+            dismissButton = { TextButton(onClick = { showServerNotice = false }) { Text("Cancel") } }
+        )
+    }
+
+    // Purge Media Cache Dialog
+    if (showPurgeMedia) {
+        var days by remember { mutableStateOf("30") }
+        AlertDialog(
+            onDismissRequest = { showPurgeMedia = false },
+            title = { Text("Purge remote media cache") },
+            text = {
+                OutlinedTextField(days, { days = it }, label = { Text("Delete cached media older than (days)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPurgeMedia = false
+                    val d = days.toLongOrNull() ?: 30L
+                    val beforeMs = System.currentTimeMillis() - d * 86_400_000L
+                    scope.launch {
+                        session.adminCall { MatrixBridge.adminPurgeMediaCache(it, beforeMs) }
+                            .onSuccess { statusBanner = "Purged ${it.get("deleted")?.asInt ?: 0} remote media items" }
+                            .onFailure { error = it.message ?: "Purge failed" }
+                    }
+                }) { Text("Purge") }
+            },
+            dismissButton = { TextButton(onClick = { showPurgeMedia = false }) { Text("Cancel") } }
+        )
+    }
+
+    // Federation Destinations Dialog
+    if (showFedSheet) {
+        AlertDialog(
+            onDismissRequest = { showFedSheet = false },
+            title = { Text("Federation destinations") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(fedDestinations) { d ->
+                        val dest = d.get("destination")?.asString ?: "unknown"
+                        val failTs = d.get("failure_ts")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+                        Column(Modifier.padding(vertical = 6.dp)) {
+                            Text(dest, fontWeight = FontWeight.Medium)
+                            Text(if (failTs > 0L) "Last failure: $failTs" else "Healthy",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (failTs > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showFedSheet = false }) { Text("Close") } }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MatrixDiscoPage(acc: AccountEntity, session: MatrixSession?, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var serverName by remember { mutableStateOf(acc.domain) }
+    var busy by remember { mutableStateOf(false) }
+    var resultText by remember { mutableStateOf("") }
+    BackHandler { onBack() }
+
+    fun query() {
+        if (serverName.isBlank()) return
+        busy = true
+        scope.launch {
+            val disc = withContext(Dispatchers.IO) { MatrixBridge.discoverServer(serverName.trim()) }
+            val caps = session?.adminCall { MatrixBridge.adminDetectCapabilities(it) }?.getOrNull()
+            resultText = buildString {
+                appendLine("Discovery (.well-known):")
+                appendLine(disc)
+                if (caps != null) {
+                    appendLine("\nCapabilities & Versions:")
+                    appendLine(Gson().toJson(caps))
+                }
+            }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(acc.id) { query() }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Matrix server discovery", style = MaterialTheme.typography.headlineSmall) },
+                navigationIcon = { WardBackButton(onBack) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())
+                .navigationBarsPadding().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedTextField(serverName, { serverName = it }, label = { Text("Server domain") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Button(onClick = { query() }, enabled = !busy) { Text("Discover") }
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (resultText.isNotBlank()) {
+                Surface(color = wardPanelColor(), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    SelectionContainer {
+                        Text(resultText, fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                            modifier = Modifier.padding(14.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MatrixProtocolConsolePage(acc: AccountEntity, session: MatrixSession, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var diagnostics by remember { mutableStateOf(session.encryptionDiagnostics()) }
+    var roomId by remember { mutableStateOf("") }
+    var eventType by remember { mutableStateOf("m.room.topic") }
+    var contentJson by remember { mutableStateOf("""{"topic":""}""") }
+    var output by remember { mutableStateOf("") }
+    BackHandler { onBack() }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Matrix protocol console", style = MaterialTheme.typography.headlineSmall) },
+                navigationIcon = { WardBackButton(onBack) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())
+                .navigationBarsPadding().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SettingsSectionLabel("Session & Crypto Diagnostics")
+            Surface(color = wardPanelColor(), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                SelectionContainer {
+                    Text(diagnostics, fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                        modifier = Modifier.padding(14.dp))
+                }
+            }
+            OutlinedButton(onClick = { diagnostics = session.encryptionDiagnostics() }) { Text("Refresh diagnostics") }
+
+            SettingsSectionLabel("Send State Event")
+            OutlinedTextField(roomId, { roomId = it }, label = { Text("Room ID (!room:server)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(eventType, { eventType = it }, label = { Text("Event type") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(contentJson, { contentJson = it }, label = { Text("Content JSON") },
+                modifier = Modifier.fillMaxWidth())
+            Button(enabled = roomId.isNotBlank() && eventType.isNotBlank(), onClick = {
+                scope.launch {
+                    session.adminCall { MatrixBridge.sendStateEvent(it, roomId.trim(), eventType.trim(), "", contentJson) }
+                        .onSuccess { output = Gson().toJson(it) }
+                        .onFailure { output = "Error: ${it.message}" }
+                }
+            }) { Text("Send state event") }
+            if (output.isNotBlank()) {
+                Text(output, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
         }
     }
